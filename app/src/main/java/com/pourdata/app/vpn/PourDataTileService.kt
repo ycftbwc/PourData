@@ -7,7 +7,7 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import androidx.core.content.ContextCompat
-import com.pourdata.app.MainActivity
+import com.pourdata.app.ui.MainActivity
 
 class PourDataTileService : TileService() {
 

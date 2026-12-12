@@ -10,423 +10,430 @@ import com.pourdata.app.localcdn.LocalCdnEngine
 import com.pourdata.app.rules.HeaderOptimizer
 import com.pourdata.app.rules.UrlTrackingParamStripper
 import com.pourdata.app.rules.WebFontFilter
-import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
-import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.charset.StandardCharsets
-import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 class HttpTrafficOptimizer(
-    private val settingsRepository: SettingsRepository,
-    private val statsRepository: StatsRepository,
-    private val cloudflareDetector: CloudflareBypassDetector,
-    private val certPinningManager: CertPinningBypassManager,
+    private val cloudflareBypassDetector: CloudflareBypassDetector,
+    private val certPinningBypassManager: CertPinningBypassManager,
     private val localCdnEngine: LocalCdnEngine,
     private val webFontFilter: WebFontFilter,
-    private val headerOptimizer: HeaderOptimizer,
-    private val localResponseCache: LocalResponseCache,
-    private val protectSocket: (Socket) -> Boolean = { true }
+    private val responseCache: LocalResponseCache,
+    private val settingsRepository: SettingsRepository,
+    private val statsRepository: StatsRepository,
+    private val protectSocket: (Socket) -> Boolean
 ) {
 
-    companion object {
-        private const val CONNECT_TIMEOUT_MS = 10_000
-        private const val READ_TIMEOUT_MS = 30_000
-        private const val BUFFER_SIZE = 16_384
-        private const val IMAGE_RECOMPRESS_THRESHOLD_BYTES = 25 * 1024
-        private const val ESTIMATED_FONT_BYTES_SAVED = 45L * 1024L
-        private const val LOCAL_CDN_LATENCY_SAVED_MS = 120L
-        private const val CACHE_LATENCY_SAVED_MS = 80L
-    }
+    private val headerOptimizer = HeaderOptimizer()
 
-    private data class HttpRequest(
-        val method: String,
-        val path: String,
-        val version: String,
-        val headers: LinkedHashMap<String, String>,
-        val body: ByteArray
-    )
-
-    private data class HttpResponseHead(
-        val statusLine: String,
-        val statusCode: Int,
-        val headers: LinkedHashMap<String, String>,
-        val multiHeaders: Map<String, List<String>>
-    )
-
-    fun handleHttpStream(
+    fun handleHttpSession(
         clientIn: InputStream,
         clientOut: OutputStream,
         targetHost: String,
         targetPort: Int,
-        isHttps: Boolean,
+        isTls: Boolean,
         appPackage: String
     ) {
-        val bufferedIn = BufferedInputStream(clientIn, BUFFER_SIZE)
+        val request = readHttpRequest(clientIn) ?: return
+        val settings = settingsRepository.settings.value
 
-        while (true) {
-            val request = readHttpRequest(bufferedIn) ?: break
-            val settings = settingsRepository.settings.value
-            val hostHeader = request.headers.entries
-                .firstOrNull { it.key.equals("Host", ignoreCase = true) }
-                ?.value
-                ?.substringBefore(':')
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-            val effectiveHost = hostHeader ?: targetHost
-            val isGet = request.method.equals("GET", ignoreCase = true)
+        val hostHeader = request.headers.entries
+            .firstOrNull { it.key.equals("Host", ignoreCase = true) }
+            ?.value
+            ?.substringBefore(':')
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: targetHost
 
-            // a) Cloudflare bypass check
-            if (settings.autoBypassCloudflare &&
-                cloudflareDetector.shouldBypassRequest(effectiveHost, request.path, request.headers)
-            ) {
+        var path = request.path
+        val scheme = if (isTls) "https" else "http"
+
+        // 1. Strip tracking params on GET
+        if (settings.urlParamStripperEnabled && request.method.equals("GET", ignoreCase = true)) {
+            val fullUrl = "$scheme://$hostHeader$path"
+            val stripped = UrlTrackingParamStripper.stripTrackingParams(fullUrl)
+            if (stripped.strippedCount > 0) {
+                val idx = stripped.cleanedUrl.indexOf(hostHeader)
+                if (idx >= 0) {
+                    val afterHost = stripped.cleanedUrl.substring(idx + hostHeader.length)
+                    path = if (afterHost.startsWith("/")) afterHost else "/$afterHost"
+                }
                 statsRepository.recordEvent(
                     appPackage = appPackage,
-                    host = effectiveHost,
-                    path = request.path,
-                    action = "BYPASSED",
-                    reason = "Cloudflare bypass"
+                    host = hostHeader,
+                    path = path,
+                    action = "PARAMS_STRIPPED",
+                    reason = "Removed ${stripped.strippedCount} tracking params",
+                    paramsDelta = stripped.strippedCount.toLong()
                 )
-                forwardUnmodified(
-                    request = request,
-                    clientOut = clientOut,
-                    targetHost = targetHost,
-                    targetPort = targetPort,
-                    isHttps = isHttps
+            }
+        }
+
+        // 2. LocalCDN hit (0 upstream bytes)
+        if (settings.localCdnEnabled && request.method.equals("GET", ignoreCase = true)) {
+            val cdnResp = localCdnEngine.serve(hostHeader, path)
+            if (cdnResp != null) {
+                val headers = linkedMapOf(
+                    "Content-Type" to cdnResp.contentType,
+                    "Content-Length" to cdnResp.bytes.size.toString(),
+                    "X-PourData-Source" to "local-cdn",
+                    "Connection" to "close"
                 )
-                if (shouldCloseConnection(request.headers, null)) break
-                continue
-            }
-
-            // b) URL tracking param stripping
-            var cleanedPath = request.path
-            if (isGet && settings.urlParamStripperEnabled) {
-                val stripResult = UrlTrackingParamStripper.stripTrackingParams(request.path)
-                if (stripResult.strippedCount > 0) {
-                    cleanedPath = stripResult.cleanedUrl
-                    statsRepository.recordEvent(
-                        appPackage = appPackage,
-                        host = effectiveHost,
-                        path = cleanedPath,
-                        action = "OPTIMIZED",
-                        reason = "Stripped ${stripResult.strippedCount} tracking params",
-                        paramsDelta = stripResult.strippedCount.toLong()
-                    )
-                }
-            }
-
-            // c) LocalCDN check
-            if (isGet && settings.localCdnEnabled) {
-                val cdnResponse = localCdnEngine.serve(effectiveHost, cleanedPath)
-                if (cdnResponse != null) {
-                    val statusLine = "HTTP/1.1 200 OK"
-                    writeHttpResponse(clientOut, statusLine, cdnResponse.headers, cdnResponse.body)
-                    statsRepository.recordEvent(
-                        appPackage = appPackage,
-                        host = effectiveHost,
-                        path = cleanedPath,
-                        action = "LOCAL_CDN",
-                        reason = "LocalCDN: ${cdnResponse.libraryName}",
-                        bytesSaved = cdnResponse.body.size.toLong(),
-                        latencySavedMs = LOCAL_CDN_LATENCY_SAVED_MS,
-                        localCdnDelta = 1L
-                    )
-                    if (shouldCloseConnection(request.headers, cdnResponse.headers)) break
-                    continue
-                }
-            }
-
-            // d) Local response cache check
-            val scheme = if (isHttps) "https" else "http"
-            val fullUrl = "$scheme://$effectiveHost$cleanedPath"
-            if (isGet && settings.localResponseCacheEnabled) {
-                val cached = localResponseCache.get(fullUrl)
-                if (cached != null) {
-                    writeHttpResponse(clientOut, cached.statusLine, cached.headers, cached.body)
-                    statsRepository.recordEvent(
-                        appPackage = appPackage,
-                        host = effectiveHost,
-                        path = cleanedPath,
-                        action = "CACHED",
-                        reason = "LocalResponseCache hit",
-                        bytesSaved = cached.body.size.toLong(),
-                        latencySavedMs = CACHE_LATENCY_SAVED_MS,
-                        cacheDelta = 1L
-                    )
-                    if (shouldCloseConnection(request.headers, cached.headers)) break
-                    continue
-                }
-            }
-
-            // e) Web font dropper
-            if (isGet && settings.webFontDropperEnabled) {
-                val acceptHeader = request.headers.entries
-                    .firstOrNull { it.key.equals("Accept", ignoreCase = true) }
-                    ?.value
-                val fontDecision = webFontFilter.evaluate(
-                    url = fullUrl,
-                    acceptHeader = acceptHeader,
-                    contentType = null,
-                    keepIconFonts = settings.keepIconFonts
+                writeHttpResponse(clientOut, "HTTP/1.1 200 OK", headers, cdnResp.bytes)
+                statsRepository.recordEvent(
+                    appPackage = appPackage,
+                    host = hostHeader,
+                    path = path,
+                    action = "LOCAL_CDN_HIT",
+                    reason = cdnResp.libraryName,
+                    bytesSaved = cdnResp.bytes.size.toLong(),
+                    latencySavedMs = 45L,
+                    localCdnDelta = 1L
                 )
-                if (fontDecision.shouldDrop) {
-                    val emptyHeaders = linkedMapOf(
-                        "Content-Type" to "text/plain; charset=utf-8",
-                        "Content-Length" to "0",
-                        "X-PourData-Blocked" to "WebFont"
-                    )
-                    writeHttpResponse(clientOut, "HTTP/1.1 200 OK", emptyHeaders, ByteArray(0))
-                    statsRepository.recordEvent(
-                        appPackage = appPackage,
-                        host = effectiveHost,
-                        path = cleanedPath,
-                        action = "BLOCKED",
-                        reason = fontDecision.reason,
-                        bytesSaved = ESTIMATED_FONT_BYTES_SAVED,
-                        fontsDelta = 1L
-                    )
-                    if (shouldCloseConnection(request.headers, emptyHeaders)) break
-                    continue
-                }
+                return
             }
+        }
 
-            // f) Optimize request headers
-            val optimizedHeaders = if (settings.headerOptimizationEnabled) {
-                headerOptimizer.optimizeRequestHeaders(
-                    headers = request.headers,
-                    path = cleanedPath,
-                    enableSaveData = true,
-                    enableModernImageAccept = true
+        // 3. WebFont dropper
+        if (settings.webFontDropperEnabled && request.method.equals("GET", ignoreCase = true)) {
+            val acceptHeader = request.headers.entries
+                .firstOrNull { it.key.equals("Accept", ignoreCase = true) }
+                ?.value
+            val fontDecision = webFontFilter.evaluate(
+                host = hostHeader,
+                path = path,
+                acceptHeader = acceptHeader,
+                keepIconFonts = settings.keepIconFonts
+            )
+            if (fontDecision.shouldDrop) {
+                val headers = linkedMapOf(
+                    "Content-Length" to "0",
+                    "X-PourData-Action" to "font-dropped",
+                    "Connection" to "close"
                 )
+                writeHttpResponse(clientOut, "HTTP/1.1 204 No Content", headers, ByteArray(0))
+                statsRepository.recordEvent(
+                    appPackage = appPackage,
+                    host = hostHeader,
+                    path = path,
+                    action = "FONT_DROPPED",
+                    reason = fontDecision.reason,
+                    bytesSaved = 32_768L,
+                    latencySavedMs = 30L,
+                    fontsDelta = 1L
+                )
+                return
+            }
+        }
+
+        val cacheKey = "$scheme://$hostHeader$path"
+
+        // 4. LocalResponseCache hit
+        if (settings.localResponseCacheEnabled && request.method.equals("GET", ignoreCase = true)) {
+            val cached = responseCache.get(cacheKey)
+            if (cached != null) {
+                val outHeaders = LinkedHashMap(cached.headers)
+                outHeaders["Content-Length"] = cached.body.size.toString()
+                outHeaders["X-PourData-Cache"] = "HIT"
+                outHeaders["Connection"] = "close"
+                outHeaders.remove("Transfer-Encoding")
+                writeHttpResponse(clientOut, cached.statusLine, outHeaders, cached.body)
+                statsRepository.recordEvent(
+                    appPackage = appPackage,
+                    host = hostHeader,
+                    path = path,
+                    action = "CACHE_HIT",
+                    reason = "Served from LocalResponseCache",
+                    bytesSaved = cached.body.size.toLong(),
+                    latencySavedMs = 35L,
+                    cacheDelta = 1L
+                )
+                return
+            }
+        }
+
+        // 5. Cloudflare request-level check
+        if (settings.autoBypassCloudflare &&
+            cloudflareBypassDetector.shouldBypassRequest(hostHeader, path, request.headers)
+        ) {
+            statsRepository.recordBypassHost(
+                type = "CLOUDFLARE",
+                host = hostHeader,
+                appPackage = appPackage,
+                reason = "Cloudflare request challenge/cookie"
+            )
+        }
+
+        // 6. Optimize headers (preserving native User-Agent)
+        val outboundHeaders = if (settings.headerOptimizationEnabled) {
+            headerOptimizer.optimizeRequestHeaders(
+                originalHeaders = request.headers,
+                path = path,
+                enableSaveData = true,
+                enableModernImageAccept = true
+            ).toMutableMap()
+        } else {
+            request.headers.toMutableMap()
+        }
+        outboundHeaders["Connection"] = "close"
+        outboundHeaders.remove("Accept-Encoding")
+
+        // 7. Forward upstream
+        val upstreamSocket = Socket()
+        try {
+            protectSocket(upstreamSocket)
+            upstreamSocket.connect(InetSocketAddress(targetHost, targetPort), CONNECT_TIMEOUT_MS)
+            upstreamSocket.soTimeout = READ_TIMEOUT_MS
+
+            val finalSocket: Socket = if (isTls) {
+                val sslSocket = (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                    .createSocket(upstreamSocket, hostHeader, targetPort, true) as javax.net.ssl.SSLSocket
+                sslSocket.startHandshake()
+                sslSocket
             } else {
-                request.headers
+                upstreamSocket
             }
 
-            // g) Connect upstream & send request
-            val upstreamSocket = connectUpstream(targetHost, targetPort, isHttps)
-            try {
-                val upstreamOut = upstreamSocket.getOutputStream()
-                val upstreamIn = BufferedInputStream(upstreamSocket.getInputStream(), BUFFER_SIZE)
+            finalSocket.use { sock ->
+                val upOut = sock.getOutputStream()
+                val upIn = sock.getInputStream()
 
-                writeHttpRequest(
-                    out = upstreamOut,
-                    method = request.method,
-                    path = cleanedPath,
-                    version = request.version,
-                    headers = optimizedHeaders,
-                    body = request.body
-                )
+                val reqLine = "${request.method} $path ${request.httpVersion}\r\n"
+                val headerText = buildString {
+                    append(reqLine)
+                    for ((k, v) in outboundHeaders) {
+                        append(k).append(": ").append(v).append("\r\n")
+                    }
+                    append("\r\n")
+                }
+                upOut.write(headerText.toByteArray(StandardCharsets.ISO_8859_1))
+                if (request.body.isNotEmpty()) {
+                    upOut.write(request.body)
+                }
+                upOut.flush()
 
-                val respHead = readHttpResponseHead(upstreamIn) ?: break
+                val response = readHttpResponse(upIn) ?: return
 
-                // h) Inspect response for Cloudflare
+                // Inspect for Cloudflare protection
+                val multiHeaders = response.headers.mapValues { listOf(it.value) }
                 if (settings.autoBypassCloudflare &&
-                    cloudflareDetector.inspectResponse(effectiveHost, respHead.statusCode, respHead.multiHeaders)
+                    cloudflareBypassDetector.inspectResponse(hostHeader, response.statusCode, multiHeaders)
                 ) {
-                    statsRepository.recordEvent(
+                    statsRepository.recordBypassHost(
+                        type = "CLOUDFLARE",
+                        host = hostHeader,
                         appPackage = appPackage,
-                        host = effectiveHost,
-                        path = cleanedPath,
-                        action = "BYPASSED",
-                        reason = "Cloudflare response detected"
+                        reason = "Cloudflare response header/status ${response.statusCode}"
                     )
                 }
 
-                // i) Streaming media check
-                val contentType = respHead.headers.entries
+                // Check streaming media bypass
+                val contentType = response.headers.entries
                     .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
                     ?.value
                 val rangeHeader = request.headers.entries
                     .firstOrNull { it.key.equals("Range", ignoreCase = true) }
                     ?.value
-                val isStreaming = certPinningManager.isStreamingMedia(contentType, rangeHeader)
+                val isStreaming = certPinningBypassManager.isStreamingMedia(contentType, rangeHeader)
 
-                if (isStreaming) {
-                    writeHttpResponseHead(clientOut, respHead.statusLine, respHead.headers)
-                    streamResponseBody(upstreamIn, clientOut, respHead.headers)
-                    clientOut.flush()
-                } else {
-                    val rawBody = readResponseBody(upstreamIn, respHead.headers)
-                    var finalBody = rawBody
-                    val finalHeaders = LinkedHashMap(respHead.headers)
+                var finalBody = response.body
+                val finalHeaders = LinkedHashMap(response.headers)
 
-                    // j) Image recompression
-                    if (settings.imageRecompressionEnabled &&
-                        rawBody.size > IMAGE_RECOMPRESS_THRESHOLD_BYTES &&
-                        isRecompressibleImage(contentType)
-                    ) {
-                        val recompressed = recompressImage(rawBody)
-                        if (recompressed != null && recompressed.size < rawBody.size) {
-                            val saved = (rawBody.size - recompressed.size).toLong()
-                            finalBody = recompressed
-                            updateHeaderCaseInsensitive(finalHeaders, "Content-Type", "image/jpeg")
-                            updateHeaderCaseInsensitive(finalHeaders, "Content-Length", finalBody.size.toString())
-                            removeHeaderCaseInsensitive(finalHeaders, "Transfer-Encoding")
-                            statsRepository.recordEvent(
-                                appPackage = appPackage,
-                                host = effectiveHost,
-                                path = cleanedPath,
-                                action = "OPTIMIZED",
-                                reason = "Image recompressed",
-                                bytesSaved = saved
-                            )
-                        }
+                // Optional image recompression
+                if (settings.imageRecompressionEnabled &&
+                    !isStreaming &&
+                    response.statusCode == 200 &&
+                    contentType != null &&
+                    isRecompressibleImage(contentType) &&
+                    finalBody.size > MIN_IMAGE_RECOMPRESS_BYTES
+                ) {
+                    val recompressed = recompressImage(finalBody, contentType)
+                    if (recompressed != null && recompressed.size < finalBody.size) {
+                        val saved = (finalBody.size - recompressed.size).toLong()
+                        finalBody = recompressed
+                        finalHeaders["Content-Length"] = finalBody.size.toString()
+                        finalHeaders["X-PourData-Image-Saved"] = saved.toString()
+                        statsRepository.recordEvent(
+                            appPackage = appPackage,
+                            host = hostHeader,
+                            path = path,
+                            action = "IMAGE_RECOMPRESSED",
+                            reason = contentType,
+                            bytesSaved = saved
+                        )
                     }
-
-                    // k) Store in localResponseCache if cacheable GET
-                    if (isGet && settings.localResponseCacheEnabled && respHead.statusCode == 200) {
-                        localResponseCache.put(fullUrl, respHead.statusLine, finalHeaders, finalBody)
-                    }
-
-                    // l) Write response to clientOut
-                    writeHttpResponse(clientOut, respHead.statusLine, finalHeaders, finalBody)
                 }
 
-                if (shouldCloseConnection(request.headers, respHead.headers)) break
-            } finally {
-                runCatching { upstreamSocket.close() }
+                // Store in LocalResponseCache if cacheable
+                if (settings.localResponseCacheEnabled &&
+                    !isStreaming &&
+                    request.method.equals("GET", ignoreCase = true) &&
+                    response.statusCode == 200
+                ) {
+                    responseCache.put(cacheKey, response.statusLine, finalHeaders, finalBody)
+                }
+
+                finalHeaders["Content-Length"] = finalBody.size.toString()
+                finalHeaders["Connection"] = "close"
+                finalHeaders.remove("Transfer-Encoding")
+                writeHttpResponse(clientOut, response.statusLine, finalHeaders, finalBody)
             }
+        } catch (_: Exception) {
+            // Upstream failed or client closed
         }
     }
 
-    private fun forwardUnmodified(
-        request: HttpRequest,
-        clientOut: OutputStream,
-        targetHost: String,
-        targetPort: Int,
-        isHttps: Boolean
-    ) {
-        val upstreamSocket = connectUpstream(targetHost, targetPort, isHttps)
-        try {
-            val upstreamOut = upstreamSocket.getOutputStream()
-            val upstreamIn = BufferedInputStream(upstreamSocket.getInputStream(), BUFFER_SIZE)
-            writeHttpRequest(
-                out = upstreamOut,
-                method = request.method,
-                path = request.path,
-                version = request.version,
-                headers = request.headers,
-                body = request.body
-            )
-            val respHead = readHttpResponseHead(upstreamIn) ?: return
-            writeHttpResponseHead(clientOut, respHead.statusLine, respHead.headers)
-            streamResponseBody(upstreamIn, clientOut, respHead.headers)
-            clientOut.flush()
-        } finally {
-            runCatching { upstreamSocket.close() }
+    private fun isRecompressibleImage(contentType: String): Boolean {
+        val lower = contentType.lowercase()
+        return lower.contains("image/jpeg") || lower.contains("image/jpg") || lower.contains("image/png")
+    }
+
+    private fun recompressImage(bytes: ByteArray, contentType: String): ByteArray? {
+        return try {
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            val out = ByteArrayOutputStream()
+            val format = if (contentType.lowercase().contains("png")) {
+                Bitmap.CompressFormat.PNG
+            } else {
+                Bitmap.CompressFormat.JPEG
+            }
+            bitmap.compress(format, 72, out)
+            bitmap.recycle()
+            out.toByteArray()
+        } catch (_: Exception) {
+            null
         }
     }
 
-    private fun connectUpstream(host: String, port: Int, isHttps: Boolean): Socket {
-        val plainSocket = Socket()
-        protectSocket(plainSocket)
-        plainSocket.soTimeout = READ_TIMEOUT_MS
-        plainSocket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-        if (!isHttps) {
-            return plainSocket
-        }
-        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-        val sslSocket = sslFactory.createSocket(plainSocket, host, port, true) as SSLSocket
-        sslSocket.soTimeout = READ_TIMEOUT_MS
-        sslSocket.startHandshake()
-        return sslSocket
-    }
+    private data class HttpRequest(
+        val method: String,
+        val path: String,
+        val httpVersion: String,
+        val headers: Map<String, String>,
+        val body: ByteArray
+    )
+
+    private data class HttpResponse(
+        val statusLine: String,
+        val statusCode: Int,
+        val headers: Map<String, String>,
+        val body: ByteArray
+    )
 
     private fun readHttpRequest(input: InputStream): HttpRequest? {
-        val requestLine = readLineCrlf(input) ?: return null
-        if (requestLine.isEmpty()) return null
-        val parts = requestLine.split(" ", limit = 3)
+        val headerBlock = readHeaderBlock(input) ?: return null
+        val lines = headerBlock.split("\r\n")
+        if (lines.isEmpty()) return null
+        val parts = lines[0].split(' ', limit = 3)
         if (parts.size < 3) return null
-        val method = parts[0]
-        val path = parts[1]
-        val version = parts[2]
 
         val headers = LinkedHashMap<String, String>()
-        while (true) {
-            val line = readLineCrlf(input) ?: break
-            if (line.isEmpty()) break
-            val colonIdx = line.indexOf(':')
-            if (colonIdx > 0) {
-                val name = line.substring(0, colonIdx).trim()
-                val value = line.substring(colonIdx + 1).trim()
-                headers[name] = value
+        for (i in 1 until lines.size) {
+            val line = lines[i]
+            val colon = line.indexOf(':')
+            if (colon > 0) {
+                headers[line.substring(0, colon).trim()] = line.substring(colon + 1).trim()
             }
         }
 
         val contentLength = headers.entries
             .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
-            ?.value
-            ?.toIntOrNull()
-            ?: 0
+            ?.value?.toIntOrNull() ?: 0
 
-        val body = if (contentLength > 0) {
-            readExactBytes(input, contentLength)
-        } else {
-            ByteArray(0)
-        }
-
-        return HttpRequest(method, path, version, headers, body)
+        val body = if (contentLength > 0) readFixedBytes(input, contentLength) else ByteArray(0)
+        return HttpRequest(parts[0], parts[1], parts[2], headers, body)
     }
 
-    private fun readHttpResponseHead(input: InputStream): HttpResponseHead? {
-        val statusLine = readLineCrlf(input) ?: return null
-        if (statusLine.isEmpty()) return null
-        val statusCode = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 200
+    private fun readHttpResponse(input: InputStream): HttpResponse? {
+        val headerBlock = readHeaderBlock(input) ?: return null
+        val lines = headerBlock.split("\r\n")
+        if (lines.isEmpty()) return null
+        val statusLine = lines[0]
+        val statusCode = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 200
 
         val headers = LinkedHashMap<String, String>()
-        val multiHeaders = LinkedHashMap<String, MutableList<String>>()
-        while (true) {
-            val line = readLineCrlf(input) ?: break
-            if (line.isEmpty()) break
-            val colonIdx = line.indexOf(':')
-            if (colonIdx > 0) {
-                val name = line.substring(0, colonIdx).trim()
-                val value = line.substring(colonIdx + 1).trim()
-                headers[name] = value
-                multiHeaders.getOrPut(name) { mutableListOf() }.add(value)
+        for (i in 1 until lines.size) {
+            val line = lines[i]
+            val colon = line.indexOf(':')
+            if (colon > 0) {
+                headers[line.substring(0, colon).trim()] = line.substring(colon + 1).trim()
             }
         }
 
-        return HttpResponseHead(statusLine, statusCode, headers, multiHeaders)
+        val isChunked = headers.entries
+            .any { it.key.equals("Transfer-Encoding", ignoreCase = true) && it.value.contains("chunked", ignoreCase = true) }
+        val contentLength = headers.entries
+            .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
+            ?.value?.toIntOrNull()
+
+        val body = when {
+            isChunked -> readChunkedBody(input)
+            contentLength != null && contentLength >= 0 -> readFixedBytes(input, contentLength)
+            else -> input.readBytes()
+        }
+        return HttpResponse(statusLine, statusCode, headers, body)
     }
 
-    private fun writeHttpRequest(
-        out: OutputStream,
-        method: String,
-        path: String,
-        version: String,
-        headers: Map<String, String>,
-        body: ByteArray
-    ) {
-        val sb = StringBuilder()
-        sb.append(method).append(' ').append(path).append(' ').append(version).append("\r\n")
-        for ((k, v) in headers) {
-            sb.append(k).append(": ").append(v).append("\r\n")
+    private fun readHeaderBlock(input: InputStream): String? {
+        val baos = ByteArrayOutputStream()
+        var prev3 = 0
+        var prev2 = 0
+        var prev1 = 0
+        while (true) {
+            val b = input.read()
+            if (b == -1) return null
+            baos.write(b)
+            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
+                break
+            }
+            prev3 = prev2
+            prev2 = prev1
+            prev1 = b
+            if (baos.size() > MAX_HEADER_BYTES) return null
         }
-        sb.append("\r\n")
-        out.write(sb.toString().toByteArray(StandardCharsets.ISO_8859_1))
-        if (body.isNotEmpty()) {
-            out.write(body)
-        }
-        out.flush()
+        return baos.toString(StandardCharsets.ISO_8859_1.name()).trimEnd('\r', '\n')
     }
 
-    private fun writeHttpResponseHead(
-        out: OutputStream,
-        statusLine: String,
-        headers: Map<String, String>
-    ) {
-        val sb = StringBuilder()
-        sb.append(statusLine).append("\r\n")
-        for ((k, v) in headers) {
-            sb.append(k).append(": ").append(v).append("\r\n")
+    private fun readFixedBytes(input: InputStream, length: Int): ByteArray {
+        val buf = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val read = input.read(buf, offset, length - offset)
+            if (read == -1) break
+            offset += read
         }
-        sb.append("\r\n")
-        out.write(sb.toString().toByteArray(StandardCharsets.ISO_8859_1))
+        return if (offset == length) buf else buf.copyOf(offset)
+    }
+
+    private fun readChunkedBody(input: InputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val sizeLine = readLine(input) ?: break
+            val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
+            if (chunkSize == 0) {
+                readLine(input)
+                break
+            }
+            out.write(readFixedBytes(input, chunkSize))
+            readLine(input) // trailing CRLF
+        }
+        return out.toByteArray()
+    }
+
+    private fun readLine(input: InputStream): String? {
+        val baos = ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (baos.size() == 0) null else baos.toString(StandardCharsets.ISO_8859_1.name())
+            if (b == '\n'.code) break
+            if (b != '\r'.code) baos.write(b)
+        }
+        return baos.toString(StandardCharsets.ISO_8859_1.name())
     }
 
     private fun writeHttpResponse(
@@ -435,198 +442,24 @@ class HttpTrafficOptimizer(
         headers: Map<String, String>,
         body: ByteArray
     ) {
-        val outHeaders = LinkedHashMap(headers)
-        removeHeaderCaseInsensitive(outHeaders, "Transfer-Encoding")
-        updateHeaderCaseInsensitive(outHeaders, "Content-Length", body.size.toString())
-        writeHttpResponseHead(out, statusLine, outHeaders)
+        val headerText = buildString {
+            append(statusLine).append("\r\n")
+            for ((k, v) in headers) {
+                append(k).append(": ").append(v).append("\r\n")
+            }
+            append("\r\n")
+        }
+        out.write(headerText.toByteArray(StandardCharsets.ISO_8859_1))
         if (body.isNotEmpty()) {
             out.write(body)
         }
         out.flush()
     }
 
-    private fun readResponseBody(input: InputStream, headers: Map<String, String>): ByteArray {
-        val transferEncoding = headers.entries
-            .firstOrNull { it.key.equals("Transfer-Encoding", ignoreCase = true) }
-            ?.value
-            ?.lowercase()
-        if (transferEncoding != null && transferEncoding.contains("chunked")) {
-            return readChunkedBody(input)
-        }
-
-        val contentLength = headers.entries
-            .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
-            ?.value
-            ?.toIntOrNull()
-        if (contentLength != null) {
-            return if (contentLength > 0) readExactBytes(input, contentLength) else ByteArray(0)
-        }
-
-        val buffer = ByteArrayOutputStream()
-        val chunk = ByteArray(BUFFER_SIZE)
-        while (true) {
-            val read = input.read(chunk)
-            if (read <= 0) break
-            buffer.write(chunk, 0, read)
-        }
-        return buffer.toByteArray()
-    }
-
-    private fun streamResponseBody(
-        input: InputStream,
-        out: OutputStream,
-        headers: Map<String, String>
-    ) {
-        val transferEncoding = headers.entries
-            .firstOrNull { it.key.equals("Transfer-Encoding", ignoreCase = true) }
-            ?.value
-            ?.lowercase()
-        if (transferEncoding != null && transferEncoding.contains("chunked")) {
-            while (true) {
-                val sizeLine = readLineCrlf(input) ?: break
-                out.write((sizeLine + "\r\n").toByteArray(StandardCharsets.ISO_8859_1))
-                val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: 0
-                if (chunkSize == 0) {
-                    while (true) {
-                        val trailer = readLineCrlf(input) ?: break
-                        out.write((trailer + "\r\n").toByteArray(StandardCharsets.ISO_8859_1))
-                        if (trailer.isEmpty()) break
-                    }
-                    break
-                }
-                val data = readExactBytes(input, chunkSize)
-                out.write(data)
-                readLineCrlf(input)
-                out.write("\r\n".toByteArray(StandardCharsets.ISO_8859_1))
-                out.flush()
-            }
-            return
-        }
-
-        val contentLength = headers.entries
-            .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
-            ?.value
-            ?.toLongOrNull()
-
-        val buffer = ByteArray(BUFFER_SIZE)
-        if (contentLength != null) {
-            var remaining = contentLength
-            while (remaining > 0) {
-                val toRead = minOf(remaining, buffer.size.toLong()).toInt()
-                val read = input.read(buffer, 0, toRead)
-                if (read <= 0) break
-                out.write(buffer, 0, read)
-                remaining -= read
-            }
-        } else {
-            while (true) {
-                val read = input.read(buffer)
-                if (read <= 0) break
-                out.write(buffer, 0, read)
-            }
-        }
-        out.flush()
-    }
-
-    private fun readChunkedBody(input: InputStream): ByteArray {
-        val out = ByteArrayOutputStream()
-        while (true) {
-            val sizeLine = readLineCrlf(input) ?: break
-            val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: 0
-            if (chunkSize == 0) {
-                while (true) {
-                    val trailer = readLineCrlf(input) ?: break
-                    if (trailer.isEmpty()) break
-                }
-                break
-            }
-            val data = readExactBytes(input, chunkSize)
-            out.write(data)
-            readLineCrlf(input)
-        }
-        return out.toByteArray()
-    }
-
-    private fun readExactBytes(input: InputStream, count: Int): ByteArray {
-        val result = ByteArray(count)
-        var offset = 0
-        while (offset < count) {
-            val read = input.read(result, offset, count - offset)
-            if (read < 0) throw EOFException("Unexpected EOF while reading $count bytes")
-            offset += read
-        }
-        return result
-    }
-
-    private fun readLineCrlf(input: InputStream): String? {
-        val sb = StringBuilder()
-        var prev = -1
-        while (true) {
-            val b = input.read()
-            if (b == -1) {
-                return if (sb.isEmpty()) null else sb.toString()
-            }
-            if (b == '\n'.code) {
-                if (prev == '\r'.code && sb.isNotEmpty()) {
-                    sb.deleteCharAt(sb.length - 1)
-                }
-                return sb.toString()
-            }
-            sb.append(b.toChar())
-            prev = b
-        }
-    }
-
-    private fun isRecompressibleImage(contentType: String?): Boolean {
-        val mime = contentType?.substringBefore(';')?.trim()?.lowercase() ?: return false
-        return mime == "image/jpeg" || mime == "image/jpg" || mime == "image/png"
-    }
-
-    private fun recompressImage(rawBytes: ByteArray): ByteArray? {
-        return runCatching {
-            val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return null
-            try {
-                val out = ByteArrayOutputStream()
-                val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, 72, out)
-                if (ok) out.toByteArray() else null
-            } finally {
-                bitmap.recycle()
-            }
-        }.getOrNull()
-    }
-
-    private fun shouldCloseConnection(
-        reqHeaders: Map<String, String>,
-        respHeaders: Map<String, String>?
-    ): Boolean {
-        val reqConn = reqHeaders.entries
-            .firstOrNull { it.key.equals("Connection", ignoreCase = true) }
-            ?.value
-            ?.lowercase()
-        if (reqConn == "close") return true
-        val respConn = respHeaders?.entries
-            ?.firstOrNull { it.key.equals("Connection", ignoreCase = true) }
-            ?.value
-            ?.lowercase()
-        return respConn == "close"
-    }
-
-    private fun updateHeaderCaseInsensitive(
-        headers: LinkedHashMap<String, String>,
-        key: String,
-        value: String
-    ) {
-        removeHeaderCaseInsensitive(headers, key)
-        headers[key] = value
-    }
-
-    private fun removeHeaderCaseInsensitive(
-        headers: LinkedHashMap<String, String>,
-        key: String
-    ) {
-        val existingKey = headers.keys.firstOrNull { it.equals(key, ignoreCase = true) }
-        if (existingKey != null) {
-            headers.remove(existingKey)
-        }
+    companion object {
+        private const val CONNECT_TIMEOUT_MS = 10_000
+        private const val READ_TIMEOUT_MS = 20_000
+        private const val MAX_HEADER_BYTES = 64 * 1024
+        private const val MIN_IMAGE_RECOMPRESS_BYTES = 24 * 1024
     }
 }

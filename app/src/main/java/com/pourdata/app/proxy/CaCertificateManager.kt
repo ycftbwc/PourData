@@ -173,6 +173,12 @@ class CaCertificateManager(private val context: Context) {
         }
     }
 
+    fun getRootCaFingerprintSha256(): String {
+        ensureRootCa()
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(rootCaCert!!.encoded)
+        return digest.joinToString(":") { "%02X".format(it) }
+    }
+
     fun createServerSslContext(hostname: String): SSLContext {
         ensureRootCa()
         val normalizedHost = hostname.trim().lowercase().ifEmpty { "localhost" }

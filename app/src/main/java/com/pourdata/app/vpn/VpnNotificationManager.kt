@@ -8,7 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import androidx.core.app.NotificationCompat
-import com.pourdata.app.MainActivity
+import com.pourdata.app.ui.MainActivity
 import java.util.Locale
 
 class VpnNotificationManager(private val context: Context) {

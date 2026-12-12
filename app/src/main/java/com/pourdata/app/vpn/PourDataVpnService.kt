@@ -171,12 +171,12 @@ class PourDataVpnService : VpnService() {
                 caCertificateManager = container.caCertificateManager,
                 cloudflareBypassDetector = container.cloudflareBypassDetector,
                 certPinningBypassManager = container.certPinningBypassManager,
-                httpTrafficOptimizer = container.httpTrafficOptimizer,
+                httpTrafficOptimizer = container.createHttpTrafficOptimizer { socket -> protect(socket) },
                 protectSocket = { socket -> protect(socket) }
             )
             proxy.start()
             localProxyServer = proxy
-            proxyPort = proxy.port
+            proxyPort = proxy.localPort
         }
 
         VpnStateHolder.update {
@@ -246,7 +246,7 @@ class PourDataVpnService : VpnService() {
                     val query = DnsPacket.parseQuery(dnsPayload)
                     if (query != null) {
                         val decision = if (settings.dnsAdBlockerEnabled && !isPaused) {
-                            container.dnsSinkholeEngine.isBlocked(query.domain, settings.blockDohDot)
+                            container.dnsSinkholeEngine.isBlocked(query.question.name, settings.blockDohDot)
                         } else {
                             null
                         }
@@ -258,7 +258,7 @@ class PourDataVpnService : VpnService() {
 
                             container.statsRepository.recordEvent(
                                 appPackage = appPackage,
-                                host = query.domain,
+                                host = query.question.name,
                                 action = "BLOCKED",
                                 reason = if (decision.isDohEndpoint) "DoH endpoint blocked" else "DNS sinkhole (${decision.matchedRule ?: "rule"})",
                                 bytesSaved = 18_432L,
@@ -298,7 +298,7 @@ class PourDataVpnService : VpnService() {
                     settings.deepOptimizationEnabled && settings.dropQuicInDeepMode && !isPaused
                 ) {
                     val isMitmBypass = (appRule?.mitmBypass == true) ||
-                        container.certPinningBypassManager.isPackagePinned(appPackage)
+                        container.certPinningBypassManager.shouldBypassTls(appPackage, null)
                     if (!isMitmBypass) {
                         continue
                     }

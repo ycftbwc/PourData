@@ -85,16 +85,13 @@ class PourDataContainer(context: Context) {
         protectSocket: (Socket) -> Boolean = { true }
     ): HttpTrafficOptimizer {
         return HttpTrafficOptimizer(
-            settingsRepository = settingsRepository,
-            statsRepository = statsRepository,
-            dnsSinkholeEngine = dnsSinkholeEngine,
             cloudflareBypassDetector = cloudflareBypassDetector,
             certPinningBypassManager = certPinningBypassManager,
             localCdnEngine = localCdnEngine,
             webFontFilter = webFontFilter,
-            headerOptimizer = headerOptimizer,
-            caCertificateManager = caCertificateManager,
-            localResponseCache = localResponseCache,
+            responseCache = localResponseCache,
+            settingsRepository = settingsRepository,
+            statsRepository = statsRepository,
             protectSocket = protectSocket
         )
     }

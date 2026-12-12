@@ -1,0 +1,214 @@
+package com.pourdata.app.ui
+
+import android.app.Application
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.pourdata.app.PourDataApplication
+import com.pourdata.app.data.AppRuleEntity
+import com.pourdata.app.data.AppSettings
+import com.pourdata.app.data.BypassHostEntity
+import com.pourdata.app.data.ConnectionLogEntity
+import com.pourdata.app.data.DailyStatEntity
+import com.pourdata.app.data.DomainRuleEntity
+import com.pourdata.app.data.FilterListEntity
+import com.pourdata.app.data.SessionStats
+import com.pourdata.app.data.TopSavingItem
+import com.pourdata.app.vpn.VpnStateHolder
+import com.pourdata.app.vpn.VpnStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.io.File
+
+data class InstalledAppInfo(
+    val packageName: String,
+    val label: String,
+    val isSystem: Boolean
+)
+
+class PourDataViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val container = (application as PourDataApplication).container
+    private val db = container.database
+
+    val vpnStatus: StateFlow<VpnStatus> = VpnStateHolder.status
+
+    val settings: StateFlow<AppSettings> = container.settingsRepository.settings
+
+    val sessionStats: StateFlow<SessionStats> = container.statsRepository.sessionStats
+
+    val last14Days: StateFlow<List<DailyStatEntity>> = container.statsRepository.last14Days
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val recentLogs: StateFlow<List<ConnectionLogEntity>> = container.statsRepository.recentLogs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val topApps: StateFlow<List<TopSavingItem>> = container.statsRepository.topApps
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val topDomains: StateFlow<List<TopSavingItem>> = container.statsRepository.topDomains
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val bypassHosts: StateFlow<List<BypassHostEntity>> = container.statsRepository.bypassHosts
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val appRules: StateFlow<List<AppRuleEntity>> = container.statsRepository.appRules
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val domainRules: StateFlow<List<DomainRuleEntity>> = container.statsRepository.domainRules
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val filterLists: StateFlow<List<FilterListEntity>> = container.statsRepository.filterLists
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _installedApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
+    val installedApps: StateFlow<List<InstalledAppInfo>> = _installedApps.asStateFlow()
+
+    private val _caCertInstalled = MutableStateFlow(false)
+    val caCertInstalled: StateFlow<Boolean> = _caCertInstalled.asStateFlow()
+
+    private val _caFingerprint = MutableStateFlow("")
+    val caFingerprint: StateFlow<String> = _caFingerprint.asStateFlow()
+
+    private val _cacheSizeBytes = MutableStateFlow(0L)
+    val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
+
+    private val _blocklistDomainCount = MutableStateFlow(0)
+    val blocklistDomainCount: StateFlow<Int> = _blocklistDomainCount.asStateFlow()
+
+    init {
+        refreshCaStatus()
+        refreshInstalledApps()
+        viewModelScope.launch(Dispatchers.IO) {
+            _cacheSizeBytes.value = container.localResponseCache.sizeBytes()
+            _blocklistDomainCount.value = container.dnsSinkholeEngine.blocklistSize()
+        }
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        container.settingsRepository.update(transform)
+    }
+
+    fun upsertAppRule(rule: AppRuleEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.appRuleDao().upsert(rule)
+            container.reloadRulesAsync()
+        }
+    }
+
+    fun addWhitelistDomain(domain: String) {
+        val clean = domain.trim().lowercase()
+        if (clean.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.domainRuleDao().upsert(
+                DomainRuleEntity(
+                    domain = clean,
+                    isWhitelisted = true,
+                    createdAtMs = System.currentTimeMillis()
+                )
+            )
+            container.reloadRulesAsync()
+        }
+    }
+
+    fun removeWhitelistDomain(domain: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.domainRuleDao().delete(domain)
+            container.reloadRulesAsync()
+        }
+    }
+
+    fun removeBypassHost(key: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.bypassHostDao().deleteByKey(key)
+            container.reloadRulesAsync()
+        }
+    }
+
+    fun clearBypassHosts(type: String? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (type == null) {
+                db.bypassHostDao().clearAll()
+                container.cloudflareBypassDetector.clearCache()
+                container.certPinningBypassManager.clearDetectedEntries()
+            } else {
+                db.bypassHostDao().clearByType(type)
+                if (type == "CLOUDFLARE") container.cloudflareBypassDetector.clearCache()
+                if (type == "CERT_PINNING") container.certPinningBypassManager.clearDetectedEntries()
+            }
+        }
+    }
+
+    fun clearLogs() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.connectionLogDao().clearAll()
+        }
+    }
+
+    fun clearHttpCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.localResponseCache.clear()
+            _cacheSizeBytes.value = container.localResponseCache.sizeBytes()
+        }
+    }
+
+    fun refreshCaStatus() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _caCertInstalled.value = container.caCertificateManager.isUserCaInstalled()
+            _caFingerprint.value = container.caCertificateManager.getRootCaFingerprintSha256()
+        }
+    }
+
+    fun exportCaCert(): File? {
+        return container.caCertificateManager.exportCaCertificateToCache()
+    }
+
+    fun triggerFilterListUpdate() {
+        com.pourdata.app.rules.FilterListUpdateWorker.runNow(getApplication())
+    }
+
+    fun toggleFilterList(listId: String, enabled: Boolean) {
+        val list = filterLists.value.find { it.id == listId } ?: return
+        toggleFilterList(list, enabled)
+    }
+
+    fun toggleFilterList(list: FilterListEntity, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.filterListDao().upsert(list.copy(enabled = enabled))
+            container.dnsSinkholeEngine.reloadFromDatabase()
+            _blocklistDomainCount.value = container.dnsSinkholeEngine.blocklistSize()
+        }
+    }
+
+    fun exportSettingsJson(): String {
+        return container.settingsRepository.exportJson()
+    }
+
+    fun importSettingsJson(json: String): Boolean {
+        return container.settingsRepository.importJson(json)
+    }
+
+    fun refreshInstalledApps() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val pm = getApplication<Application>().packageManager
+            val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                .map { appInfo ->
+                    val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    val label = pm.getApplicationLabel(appInfo).toString()
+                    InstalledAppInfo(
+                        packageName = appInfo.packageName,
+                        label = label,
+                        isSystem = isSystem
+                    )
+                }
+                .sortedBy { it.label.lowercase() }
+            _installedApps.value = apps
+        }
+    }
+}

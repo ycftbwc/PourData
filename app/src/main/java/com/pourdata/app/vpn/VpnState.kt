@@ -15,7 +15,8 @@ data class VpnStatus(
     val isPaused: Boolean = false,
     val mode: VpnMode = VpnMode.DNS_ONLY,
     val activeSessions: Int = 0,
-    val proxyPort: Int = 0
+    val proxyPort: Int = 0,
+    val privateDnsStatus: PrivateDnsStatus = PrivateDnsStatus()
 )
 
 object VpnStateHolder {

@@ -3,6 +3,8 @@ package com.pourdata.app.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
@@ -39,6 +42,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -51,21 +56,42 @@ import com.pourdata.app.data.DomainRuleEntity
 fun AppsExceptionsScreen(viewModel: PourDataViewModel) {
     var selectedTab by remember { mutableIntStateOf(0) }
     val tabs = listOf("Per-App Rules", "Domain Whitelist", "Auto-Bypasses")
+    val fontScale = LocalDensity.current.fontScale
+    val configuration = LocalConfiguration.current
+    val isCompactOrHighScale = fontScale >= 1.3f || configuration.screenWidthDp < 360
 
     Column(modifier = Modifier.fillMaxSize()) {
-        PrimaryTabRow(selectedTabIndex = selectedTab) {
-            tabs.forEachIndexed { index, title ->
-                Tab(
-                    selected = selectedTab == index,
-                    onClick = { selectedTab = index },
-                    text = {
-                        Text(
-                            text = title,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                )
+        if (isCompactOrHighScale) {
+            ScrollableTabRow(selectedTabIndex = selectedTab, edgePadding = 16.dp) {
+                tabs.forEachIndexed { index, title ->
+                    Tab(
+                        selected = selectedTab == index,
+                        onClick = { selectedTab = index },
+                        text = {
+                            Text(
+                                text = title,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    )
+                }
+            }
+        } else {
+            PrimaryTabRow(selectedTabIndex = selectedTab) {
+                tabs.forEachIndexed { index, title ->
+                    Tab(
+                        selected = selectedTab == index,
+                        onClick = { selectedTab = index },
+                        text = {
+                            Text(
+                                text = title,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    )
+                }
             }
         }
 
@@ -203,7 +229,10 @@ private fun AppRuleToggleRow(
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.bodySmall
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp)
         )
         Switch(
             checked = checked,
@@ -216,6 +245,9 @@ private fun AppRuleToggleRow(
 private fun DomainWhitelistTab(viewModel: PourDataViewModel) {
     val domainRules by viewModel.domainRules.collectAsState()
     var domainInput by remember { mutableStateOf("") }
+    val fontScale = LocalDensity.current.fontScale
+    val configuration = LocalConfiguration.current
+    val isCompactOrHighScale = fontScale >= 1.3f || configuration.screenWidthDp < 360
 
     Column(
         modifier = Modifier
@@ -223,29 +255,57 @@ private fun DomainWhitelistTab(viewModel: PourDataViewModel) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            OutlinedTextField(
-                value = domainInput,
-                onValueChange = { domainInput = it },
-                placeholder = { Text("example.com") },
-                singleLine = true,
-                modifier = Modifier.weight(1f)
-            )
-            Button(
-                onClick = {
-                    val cleaned = domainInput.trim()
-                    if (cleaned.isNotEmpty()) {
-                        viewModel.addWhitelistDomain(cleaned)
-                        domainInput = ""
-                    }
-                }
+        if (isCompactOrHighScale) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Text("Add")
+                OutlinedTextField(
+                    value = domainInput,
+                    onValueChange = { domainInput = it },
+                    placeholder = { Text("example.com") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = {
+                        val cleaned = domainInput.trim()
+                        if (cleaned.isNotEmpty()) {
+                            viewModel.addWhitelistDomain(cleaned)
+                            domainInput = ""
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Text("Add")
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = domainInput,
+                    onValueChange = { domainInput = it },
+                    placeholder = { Text("example.com") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = {
+                        val cleaned = domainInput.trim()
+                        if (cleaned.isNotEmpty()) {
+                            viewModel.addWhitelistDomain(cleaned)
+                            domainInput = ""
+                        }
+                    }
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Text("Add")
+                }
             }
         }
 
@@ -300,6 +360,7 @@ private fun DomainWhitelistTab(viewModel: PourDataViewModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AutoDetectedBypassesTab(viewModel: PourDataViewModel) {
     val bypassHosts by viewModel.bypassHosts.collectAsState()
@@ -310,15 +371,16 @@ private fun AutoDetectedBypassesTab(viewModel: PourDataViewModel) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
                 text = "Auto-detected (${bypassHosts.size})",
                 style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.align(Alignment.CenterVertically)
             )
             OutlinedButton(
                 onClick = { viewModel.clearBypassHosts() },
@@ -360,9 +422,9 @@ private fun AutoDetectedBypassesTab(viewModel: PourDataViewModel) {
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Surface(
                                         shape = RoundedCornerShape(50),

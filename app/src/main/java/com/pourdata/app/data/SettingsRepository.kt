@@ -10,9 +10,10 @@ import org.json.JSONObject
 data class AppSettings(
     val deepOptimizationEnabled: Boolean = false,
     val dnsAdBlockerEnabled: Boolean = true,
-    val blockDohDot: Boolean = true,
+    val blockDohDot: Boolean = false,
     val headerOptimizationEnabled: Boolean = true,
     val localCdnEnabled: Boolean = true,
+    val localCdnAllowVersionFallback: Boolean = false,
     val webFontDropperEnabled: Boolean = true,
     val keepIconFonts: Boolean = true,
     val urlParamStripperEnabled: Boolean = true,
@@ -47,6 +48,7 @@ class SettingsRepository(context: Context) {
             put(KEY_BLOCK_DOH_DOT, current.blockDohDot)
             put(KEY_HEADER_OPTIMIZATION, current.headerOptimizationEnabled)
             put(KEY_LOCAL_CDN, current.localCdnEnabled)
+            put(KEY_LOCAL_CDN_ALLOW_VERSION_FALLBACK, current.localCdnAllowVersionFallback)
             put(KEY_WEB_FONT_DROPPER, current.webFontDropperEnabled)
             put(KEY_KEEP_ICON_FONTS, current.keepIconFonts)
             put(KEY_URL_PARAM_STRIPPER, current.urlParamStripperEnabled)
@@ -70,6 +72,7 @@ class SettingsRepository(context: Context) {
                 blockDohDot = obj.optBoolean(KEY_BLOCK_DOH_DOT, current.blockDohDot),
                 headerOptimizationEnabled = obj.optBoolean(KEY_HEADER_OPTIMIZATION, current.headerOptimizationEnabled),
                 localCdnEnabled = obj.optBoolean(KEY_LOCAL_CDN, current.localCdnEnabled),
+                localCdnAllowVersionFallback = obj.optBoolean(KEY_LOCAL_CDN_ALLOW_VERSION_FALLBACK, current.localCdnAllowVersionFallback),
                 webFontDropperEnabled = obj.optBoolean(KEY_WEB_FONT_DROPPER, current.webFontDropperEnabled),
                 keepIconFonts = obj.optBoolean(KEY_KEEP_ICON_FONTS, current.keepIconFonts),
                 urlParamStripperEnabled = obj.optBoolean(KEY_URL_PARAM_STRIPPER, current.urlParamStripperEnabled),
@@ -97,6 +100,7 @@ class SettingsRepository(context: Context) {
             blockDohDot = prefs.getBoolean(KEY_BLOCK_DOH_DOT, defaults.blockDohDot),
             headerOptimizationEnabled = prefs.getBoolean(KEY_HEADER_OPTIMIZATION, defaults.headerOptimizationEnabled),
             localCdnEnabled = prefs.getBoolean(KEY_LOCAL_CDN, defaults.localCdnEnabled),
+            localCdnAllowVersionFallback = prefs.getBoolean(KEY_LOCAL_CDN_ALLOW_VERSION_FALLBACK, defaults.localCdnAllowVersionFallback),
             webFontDropperEnabled = prefs.getBoolean(KEY_WEB_FONT_DROPPER, defaults.webFontDropperEnabled),
             keepIconFonts = prefs.getBoolean(KEY_KEEP_ICON_FONTS, defaults.keepIconFonts),
             urlParamStripperEnabled = prefs.getBoolean(KEY_URL_PARAM_STRIPPER, defaults.urlParamStripperEnabled),
@@ -117,6 +121,7 @@ class SettingsRepository(context: Context) {
             .putBoolean(KEY_BLOCK_DOH_DOT, s.blockDohDot)
             .putBoolean(KEY_HEADER_OPTIMIZATION, s.headerOptimizationEnabled)
             .putBoolean(KEY_LOCAL_CDN, s.localCdnEnabled)
+            .putBoolean(KEY_LOCAL_CDN_ALLOW_VERSION_FALLBACK, s.localCdnAllowVersionFallback)
             .putBoolean(KEY_WEB_FONT_DROPPER, s.webFontDropperEnabled)
             .putBoolean(KEY_KEEP_ICON_FONTS, s.keepIconFonts)
             .putBoolean(KEY_URL_PARAM_STRIPPER, s.urlParamStripperEnabled)
@@ -137,6 +142,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_BLOCK_DOH_DOT = "block_doh_dot"
         private const val KEY_HEADER_OPTIMIZATION = "header_optimization_enabled"
         private const val KEY_LOCAL_CDN = "local_cdn_enabled"
+        private const val KEY_LOCAL_CDN_ALLOW_VERSION_FALLBACK = "local_cdn_allow_version_fallback"
         private const val KEY_WEB_FONT_DROPPER = "web_font_dropper_enabled"
         private const val KEY_KEEP_ICON_FONTS = "keep_icon_fonts"
         private const val KEY_URL_PARAM_STRIPPER = "url_param_stripper_enabled"

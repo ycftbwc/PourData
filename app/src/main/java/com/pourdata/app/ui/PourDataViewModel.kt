@@ -3,6 +3,7 @@ package com.pourdata.app.ui
 import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pourdata.app.PourDataApplication
@@ -15,6 +16,8 @@ import com.pourdata.app.data.DomainRuleEntity
 import com.pourdata.app.data.FilterListEntity
 import com.pourdata.app.data.SessionStats
 import com.pourdata.app.data.TopSavingItem
+import com.pourdata.app.vpn.PrivateDnsDetector
+import com.pourdata.app.vpn.PrivateDnsStatus
 import com.pourdata.app.vpn.VpnStateHolder
 import com.pourdata.app.vpn.VpnStatus
 import kotlinx.coroutines.Dispatchers
@@ -82,12 +85,27 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
     private val _blocklistDomainCount = MutableStateFlow(0)
     val blocklistDomainCount: StateFlow<Int> = _blocklistDomainCount.asStateFlow()
 
+    private val _privateDnsStatus = MutableStateFlow(PrivateDnsDetector.detect(application))
+    val privateDnsStatus: StateFlow<PrivateDnsStatus> = _privateDnsStatus.asStateFlow()
+
+    private val _localCdnMappingCount = MutableStateFlow(0)
+    val localCdnMappingCount: StateFlow<Int> = _localCdnMappingCount.asStateFlow()
+
+    private val _localCdnHostCount = MutableStateFlow(0)
+    val localCdnHostCount: StateFlow<Int> = _localCdnHostCount.asStateFlow()
+
+    private val _caExportFeedback = MutableStateFlow<String?>(null)
+    val caExportFeedback: StateFlow<String?> = _caExportFeedback.asStateFlow()
+
     init {
         refreshCaStatus()
+        refreshPrivateDnsStatus()
         refreshInstalledApps()
         viewModelScope.launch(Dispatchers.IO) {
             _cacheSizeBytes.value = container.localResponseCache.sizeBytes()
             _blocklistDomainCount.value = container.dnsSinkholeEngine.blocklistSize()
+            _localCdnMappingCount.value = container.localCdnEngine.mappingCount()
+            _localCdnHostCount.value = container.localCdnEngine.supportedHostCount()
         }
     }
 
@@ -158,15 +176,40 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun refreshPrivateDnsStatus() {
+        _privateDnsStatus.value = PrivateDnsDetector.detect(getApplication())
+    }
+
     fun refreshCaStatus() {
         viewModelScope.launch(Dispatchers.IO) {
             _caCertInstalled.value = container.caCertificateManager.isUserCaInstalled()
             _caFingerprint.value = container.caCertificateManager.getRootCaFingerprintSha256()
         }
+        refreshPrivateDnsStatus()
     }
 
     fun exportCaCert(): File? {
         return container.caCertificateManager.exportRootCaPem()
+    }
+
+    fun exportCaCertToUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = try {
+                val pemFile = container.caCertificateManager.exportRootCaPem()
+                val bytes = pemFile?.readBytes()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(bytes)
+                    }
+                    "Saved pourdata-ca.crt successfully. Now tap 'Install Certificate (Settings)' below."
+                } else {
+                    "Failed to read Root CA certificate."
+                }
+            } catch (e: Exception) {
+                "Failed to save CA certificate: ${e.message ?: "unknown error"}"
+            }
+            _caExportFeedback.value = result
+        }
     }
 
     fun triggerFilterListUpdate() {

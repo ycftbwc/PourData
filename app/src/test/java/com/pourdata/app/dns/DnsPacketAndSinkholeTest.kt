@@ -138,4 +138,29 @@ class DnsPacketAndSinkholeTest {
         assertTrue(enabled.isDohEndpoint)
         assertEquals("dns.google", enabled.matchedRule)
     }
+
+    @Test
+    fun buildQueryAndParseQueryRoundTripForHttps() {
+        val raw = DnsPacket.buildQuery("cloudflare-dns.com", qType = DnsPacket.TYPE_HTTPS, id = 0x7788)
+        val parsed = DnsPacket.parseQuery(raw)
+
+        assertNotNull(parsed)
+        parsed!!
+        assertEquals(0x7788, parsed.header.id)
+        assertEquals("cloudflare-dns.com", parsed.question.name)
+        assertEquals(DnsPacket.TYPE_HTTPS, parsed.question.qType)
+        assertEquals(DnsPacket.CLASS_IN, parsed.question.qClass)
+    }
+
+    @Test
+    fun knownDohDomainsNotBlockedByDefault() {
+        val engine = DnsSinkholeEngine()
+        assertFalse(engine.isBlocked("dns.google").blocked)
+        assertFalse(engine.isBlocked("cloudflare-dns.com").blocked)
+        assertFalse(engine.isBlocked("dns.quad9.net").blocked)
+
+        assertTrue(engine.isBlocked("dns.google", blockDoh = true).blocked)
+        assertTrue(engine.isBlocked("cloudflare-dns.com", blockDoh = true).blocked)
+        assertTrue(engine.isBlocked("dns.quad9.net", blockDoh = true).blocked)
+    }
 }

@@ -1,0 +1,38 @@
+NOTICE
+
+PourData
+Copyright (C) PourData Contributors
+Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+See LICENSE for the full license text.
+
+--------------------------------------------------------------------------------
+Third-Party Data, Rulesets, and Bundled Resources
+--------------------------------------------------------------------------------
+
+This project incorporates or derives rulesets and bundled resources from the
+following open-source projects:
+
+1. ClearURLs
+   - Source: https://rules2.clearurls.xyz/data.minify.json
+   - Repository: https://github.com/ClearURLs/Rules
+   - License: GNU Lesser General Public License v3.0 (LGPL-3.0)
+   - Usage: URL tracking parameter stripping rules compiled into
+     app/src/main/assets/rules/tracking_params.json.
+
+2. AdGuard URL Tracking Filter (filter_17_TrackParam)
+   - Repository: https://github.com/AdguardTeam/AdguardFilters
+   - License: GNU General Public License v3.0 (GPL-3.0)
+   - Usage: $removeparam tracking parameter rules compiled into
+     app/src/main/assets/rules/tracking_params.json.
+
+3. uBlock Origin Privacy Filters
+   - Repository: https://github.com/uBlockOrigin/uAssets
+   - License: GNU General Public License v3.0 (GPL-3.0)
+   - Usage: $removeparam tracking parameter rules compiled into
+     app/src/main/assets/rules/tracking_params.json.
+
+4. LocalCDN
+   - Repository: https://codeberg.org/nobody/LocalCDN
+   - License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+   - Usage: CDN domain/path mappings and bundled JavaScript/CSS framework
+     resources in app/src/main/assets/localcdn/.

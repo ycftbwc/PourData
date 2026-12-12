@@ -34,7 +34,8 @@ data class LocalCdnResponse(
 )
 
 class LocalCdnEngine(
-    private val assetProvider: AssetProvider
+    private val assetProvider: AssetProvider,
+    private val allowVersionFallback: () -> Boolean = { false }
 ) {
     private data class CdnRule(
         val libraryName: String,
@@ -44,8 +45,34 @@ class LocalCdnEngine(
         val pathRegex: Regex
     )
 
+    private data class MappingsData(
+        val hosts: Map<String, Map<String, Map<String, String>>>,
+        val versions: Map<String, List<String>>,
+        val files: Set<String>,
+        val totalMappings: Int
+    )
+
+    private val mappings: MappingsData? by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val raw = assetProvider.openAsset(MAPPINGS_ASSET_PATH) ?: return@lazy null
+        try {
+            parseMappingsJson(raw.decodeToString())
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     companion object {
-        private val SUPPORTED_HOSTS = setOf(
+        private const val MAPPINGS_ASSET_PATH = "localcdn/mappings.json"
+        private const val VERSION_PLACEHOLDER = "{version}"
+        private const val DEFAULT_ESTIMATED_BYTES_SAVED = 64_000L
+
+        private val VERSION_RE = Regex("""(?:\d{1,2}\.){1,3}\d{1,2}(?:-\d)?|latest""")
+        private val SINGLE_NUMBER_RE = Regex("""[@/v](\d{1,2})([/.]|$)""")
+
+        private const val JS_CONTENT_TYPE = "application/javascript; charset=utf-8"
+        private const val CSS_CONTENT_TYPE = "text/css; charset=utf-8"
+
+        private val LEGACY_SUPPORTED_HOSTS = setOf(
             "cdnjs.cloudflare.com",
             "cdn.jsdelivr.net",
             "ajax.googleapis.com",
@@ -55,10 +82,7 @@ class LocalCdnEngine(
             "maxcdn.bootstrapcdn.com"
         )
 
-        private const val JS_CONTENT_TYPE = "application/javascript; charset=utf-8"
-        private const val CSS_CONTENT_TYPE = "text/css; charset=utf-8"
-
-        private val RULES = listOf(
+        private val LEGACY_RULES = listOf(
             CdnRule(
                 libraryName = "jQuery",
                 assetPath = "localcdn/jquery-3.7.1.min.js",
@@ -118,21 +142,17 @@ class LocalCdnEngine(
         )
     }
 
+    fun mappingCount(): Int = mappings?.totalMappings ?: LEGACY_RULES.size
+
+    fun supportedHostCount(): Int = mappings?.hosts?.size ?: LEGACY_SUPPORTED_HOSTS.size
+
     fun match(host: String, path: String): LocalCdnMatch? {
         val normalizedHost = host.trim().lowercase()
-        if (normalizedHost !in SUPPORTED_HOSTS) {
-            return null
+        val data = mappings
+        if (data != null) {
+            return matchFromMappings(data, normalizedHost, path)
         }
-
-        val cleanPath = path.substringBefore('?').substringBefore('#')
-        val rule = RULES.firstOrNull { it.pathRegex.matches(cleanPath) } ?: return null
-
-        return LocalCdnMatch(
-            libraryName = rule.libraryName,
-            assetPath = rule.assetPath,
-            contentType = rule.contentType,
-            estimatedBytesSaved = rule.estimatedBytesSaved
-        )
+        return matchLegacy(normalizedHost, path)
     }
 
     fun serve(host: String, path: String): LocalCdnResponse? {
@@ -154,5 +174,365 @@ class LocalCdnEngine(
             body = body,
             libraryName = match.libraryName
         )
+    }
+
+    private fun matchLegacy(normalizedHost: String, path: String): LocalCdnMatch? {
+        if (normalizedHost !in LEGACY_SUPPORTED_HOSTS) {
+            return null
+        }
+        val cleanPath = path.substringBefore('?').substringBefore('#')
+        val rule = LEGACY_RULES.firstOrNull { it.pathRegex.matches(cleanPath) } ?: return null
+
+        return LocalCdnMatch(
+            libraryName = rule.libraryName,
+            assetPath = rule.assetPath,
+            contentType = rule.contentType,
+            estimatedBytesSaved = rule.estimatedBytesSaved
+        )
+    }
+
+    private fun matchFromMappings(
+        data: MappingsData,
+        normalizedHost: String,
+        path: String
+    ): LocalCdnMatch? {
+        val hostMappings = data.hosts[normalizedHost] ?: return null
+        val cleanPath = path.substringBefore('?').substringBefore('#')
+
+        var bestBasePath = ""
+        var bestPatternMap: Map<String, String>? = null
+        val hasQuery = path.contains('?')
+
+        for ((bp, pm) in hostMappings) {
+            if (cleanPath.startsWith(bp) || (hasQuery && path.startsWith(bp))) {
+                if (bp.length > bestBasePath.length) {
+                    bestBasePath = bp
+                    bestPatternMap = pm
+                }
+            }
+        }
+        val patternMap = bestPatternMap ?: return null
+        val resourcePath = cleanPath.substring(bestBasePath.length)
+
+        var requestedVersion = ""
+        val pattern: String
+        val verMatch = VERSION_RE.find(resourcePath)
+        if (verMatch != null) {
+            requestedVersion = verMatch.value
+            pattern = resourcePath.substring(0, verMatch.range.first) +
+                VERSION_PLACEHOLDER +
+                resourcePath.substring(verMatch.range.last + 1)
+        } else {
+            val singleMatch = SINGLE_NUMBER_RE.find(resourcePath)
+            if (singleMatch != null) {
+                val group1 = singleMatch.groups[1]!!
+                requestedVersion = group1.value
+                pattern = resourcePath.substring(0, group1.range.first) +
+                    VERSION_PLACEHOLDER +
+                    resourcePath.substring(group1.range.last + 1)
+            } else {
+                pattern = resourcePath
+            }
+        }
+
+        var bestMold = ""
+        var relResourcePath = ""
+        for ((mold, rel) in patternMap) {
+            if (pattern.startsWith(mold) && mold.length > bestMold.length) {
+                bestMold = mold
+                relResourcePath = rel
+            }
+        }
+        if (relResourcePath.isEmpty()) {
+            return null
+        }
+
+        if (relResourcePath.contains(VERSION_PLACEHOLDER)) {
+            val lib = relResourcePath.substringBefore('/')
+            val targetVersion = if (allowVersionFallback()) {
+                bestVersion(lib, requestedVersion, data.versions)
+            } else {
+                if (requestedVersion.isEmpty()) return null
+                requestedVersion
+            }
+            relResourcePath = relResourcePath.replace(VERSION_PLACEHOLDER, targetVersion)
+        }
+
+        val resolved = resolveLocalFile(relResourcePath, data.files) ?: return null
+        val libraryName = resolved.substringBefore('/')
+        return LocalCdnMatch(
+            libraryName = libraryName,
+            assetPath = "localcdn/resources/$resolved",
+            contentType = contentTypeForPath(resolved),
+            estimatedBytesSaved = DEFAULT_ESTIMATED_BYTES_SAVED
+        )
+    }
+
+    private fun resolveLocalFile(relPath: String, files: Set<String>): String? {
+        val candidates = ArrayList<String>(5)
+        candidates.add(relPath)
+        candidates.add("${relPath}m")
+        if (relPath.endsWith(".jsm")) {
+            candidates.add(relPath.dropLast(1))
+        }
+        if (relPath.endsWith(".js")) {
+            val base = relPath.dropLast(3)
+            candidates.add("$base.min.jsm")
+            candidates.add("$base.min.js")
+        }
+        if (relPath.endsWith(".css")) {
+            val base = relPath.dropLast(4)
+            candidates.add("$base.min.css")
+        }
+        for (cand in candidates) {
+            if (cand in files) {
+                return cand
+            }
+        }
+        return null
+    }
+
+    private fun bestVersion(
+        lib: String,
+        requested: String,
+        versions: Map<String, List<String>>
+    ): String {
+        val list = versions[lib]
+        if (list.isNullOrEmpty()) {
+            return requested
+        }
+        val req = parseVersion(requested) ?: return list[0]
+
+        for (v in list) {
+            val parsed = parseVersion(v) ?: continue
+            if (compareVersions(parsed, req) == 0) {
+                return v
+            }
+        }
+        for (v in list) {
+            val parsed = parseVersion(v) ?: continue
+            if (parsed.isNotEmpty() && req.isNotEmpty() && parsed[0] == req[0]) {
+                return v
+            }
+        }
+        return list[0]
+    }
+
+    private fun parseVersion(s: String): List<Int>? {
+        val trimmed = s.removePrefix("v")
+        val parts = trimmed.split('.')
+        val result = ArrayList<Int>(parts.size)
+        for (p in parts) {
+            val digits = p.takeWhile { it in '0'..'9' }
+            if (digits.isEmpty()) continue
+            val n = digits.toIntOrNull() ?: return null
+            result.add(n)
+        }
+        return if (result.isEmpty()) null else result
+    }
+
+    private fun compareVersions(a: List<Int>, b: List<Int>): Int {
+        val len = minOf(a.size, b.size)
+        for (i in 0 until len) {
+            if (a[i] != b[i]) {
+                return if (a[i] > b[i]) 1 else -1
+            }
+        }
+        return when {
+            a.size > b.size -> 1
+            a.size < b.size -> -1
+            else -> 0
+        }
+    }
+
+    private fun contentTypeForPath(path: String): String {
+        val ext = path.substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "js", "jsm", "mjs" -> JS_CONTENT_TYPE
+            "css" -> CSS_CONTENT_TYPE
+            "woff2" -> "font/woff2"
+            "woff" -> "font/woff"
+            "ttf" -> "font/ttf"
+            "eot" -> "application/vnd.ms-fontobject"
+            "svg" -> "image/svg+xml"
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "json", "map" -> "application/json; charset=utf-8"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun parseMappingsJson(json: String): MappingsData {
+        val root = JsonReader(json).readObject()
+        val hostsObj = root["hosts"] as? Map<*, *> ?: emptyMap<String, Any?>()
+        val versionsObj = root["versions"] as? Map<*, *> ?: emptyMap<String, Any?>()
+        val filesList = root["files"] as? List<*> ?: emptyList<Any?>()
+
+        val hosts = HashMap<String, Map<String, Map<String, String>>>(hostsObj.size)
+        var totalMappings = 0
+        for ((hostKey, baseObj) in hostsObj) {
+            val host = hostKey as? String ?: continue
+            val baseMapRaw = baseObj as? Map<*, *> ?: continue
+            val baseMap = HashMap<String, Map<String, String>>(baseMapRaw.size)
+            for ((bpKey, pmObj) in baseMapRaw) {
+                val bp = bpKey as? String ?: continue
+                val pmRaw = pmObj as? Map<*, *> ?: continue
+                val pm = HashMap<String, String>(pmRaw.size)
+                for ((patKey, resVal) in pmRaw) {
+                    val pat = patKey as? String ?: continue
+                    val res = resVal as? String ?: continue
+                    pm[pat] = res
+                    totalMappings++
+                }
+                baseMap[bp] = pm
+            }
+            hosts[host.lowercase()] = baseMap
+        }
+
+        val versions = HashMap<String, List<String>>(versionsObj.size)
+        for ((libKey, verListRaw) in versionsObj) {
+            val lib = libKey as? String ?: continue
+            val list = (verListRaw as? List<*>)?.mapNotNull { it as? String } ?: continue
+            versions[lib] = list
+        }
+
+        val files = HashSet<String>(filesList.size)
+        for (f in filesList) {
+            if (f is String) files.add(f)
+        }
+
+        return MappingsData(hosts, versions, files, totalMappings)
+    }
+
+    private class JsonReader(private val src: String) {
+        private var pos = 0
+
+        fun readObject(): Map<String, Any?> {
+            skipWhitespace()
+            expect('{')
+            val map = LinkedHashMap<String, Any?>()
+            skipWhitespace()
+            if (peek() == '}') {
+                pos++
+                return map
+            }
+            while (true) {
+                skipWhitespace()
+                val key = readString()
+                skipWhitespace()
+                expect(':')
+                val value = readValue()
+                map[key] = value
+                skipWhitespace()
+                when (peek()) {
+                    ',' -> pos++
+                    '}' -> {
+                        pos++
+                        return map
+                    }
+                    else -> throw IllegalArgumentException("Expected ',' or '}' at $pos")
+                }
+            }
+        }
+
+        private fun readArray(): List<Any?> {
+            expect('[')
+            val list = ArrayList<Any?>()
+            skipWhitespace()
+            if (peek() == ']') {
+                pos++
+                return list
+            }
+            while (true) {
+                list.add(readValue())
+                skipWhitespace()
+                when (peek()) {
+                    ',' -> pos++
+                    ']' -> {
+                        pos++
+                        return list
+                    }
+                    else -> throw IllegalArgumentException("Expected ',' or ']' at $pos")
+                }
+            }
+        }
+
+        private fun readValue(): Any? {
+            skipWhitespace()
+            return when (peek()) {
+                '{' -> readObject()
+                '[' -> readArray()
+                '"' -> readString()
+                't' -> {
+                    pos += 4
+                    true
+                }
+                'f' -> {
+                    pos += 5
+                    false
+                }
+                'n' -> {
+                    pos += 4
+                    null
+                }
+                else -> readNumber()
+            }
+        }
+
+        private fun readString(): String {
+            expect('"')
+            val sb = StringBuilder()
+            while (pos < src.length) {
+                val c = src[pos++]
+                when (c) {
+                    '"' -> return sb.toString()
+                    '\\' -> {
+                        val esc = src[pos++]
+                        when (esc) {
+                            '"', '\\', '/' -> sb.append(esc)
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                val hex = src.substring(pos, pos + 4)
+                                sb.append(hex.toInt(16).toChar())
+                                pos += 4
+                            }
+                            else -> sb.append(esc)
+                        }
+                    }
+                    else -> sb.append(c)
+                }
+            }
+            throw IllegalArgumentException("Unterminated string")
+        }
+
+        private fun readNumber(): Number {
+            val start = pos
+            while (pos < src.length && src[pos] in "-0123456789.eE+") {
+                pos++
+            }
+            val s = src.substring(start, pos)
+            return if (s.contains('.') || s.contains('e') || s.contains('E')) s.toDouble() else s.toLong()
+        }
+
+        private fun skipWhitespace() {
+            while (pos < src.length && src[pos] in " \t\r\n") {
+                pos++
+            }
+        }
+
+        private fun peek(): Char = src[pos]
+
+        private fun expect(c: Char) {
+            if (src[pos] != c) {
+                throw IllegalArgumentException("Expected '$c' at $pos, got '${src[pos]}'")
+            }
+            pos++
+        }
     }
 }

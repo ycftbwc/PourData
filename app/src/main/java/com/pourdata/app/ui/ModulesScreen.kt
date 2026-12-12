@@ -2,6 +2,8 @@ package com.pourdata.app.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ModulesScreen(viewModel: PourDataViewModel) {
     val settings by viewModel.settings.collectAsState()
@@ -116,8 +119,8 @@ fun ModulesScreen(viewModel: PourDataViewModel) {
             },
             subContent = {
                 SubToggleRow(
-                    title = "Block DoT (Port 853) & Known DoH",
-                    description = "Prevents apps from bypassing the local DNS sinkhole.",
+                    title = "Block Port 853 (Force Plaintext DNS Fallback)",
+                    description = "Sends TCP RST on port 853 so Automatic Private DNS falls back to in-tunnel port 53 filtering. Off by default to guarantee connectivity.",
                     checked = settings.blockDohDot,
                     enabled = settings.dnsAdBlockerEnabled,
                     onCheckedChange = { checked ->
@@ -144,6 +147,17 @@ fun ModulesScreen(viewModel: PourDataViewModel) {
             checked = settings.localCdnEnabled,
             onCheckedChange = { checked ->
                 viewModel.updateSettings { it.copy(localCdnEnabled = checked) }
+            },
+            subContent = {
+                SubToggleRow(
+                    title = "Allow Closest Version Fallback",
+                    description = "When off (default, SRI-safe), only exact library version matches are served locally. Enable to fall back to the closest bundled version.",
+                    checked = settings.localCdnAllowVersionFallback,
+                    enabled = settings.localCdnEnabled,
+                    onCheckedChange = { checked ->
+                        viewModel.updateSettings { it.copy(localCdnAllowVersionFallback = checked) }
+                    }
+                )
             }
         )
 
@@ -187,15 +201,16 @@ fun ModulesScreen(viewModel: PourDataViewModel) {
                 viewModel.updateSettings { it.copy(localResponseCacheEnabled = checked) }
             },
             subContent = {
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = "Cache size: ${formatBytes(cacheSizeBytes)}",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.align(Alignment.CenterVertically)
                     )
                     OutlinedButton(onClick = { viewModel.clearHttpCache() }) {
                         Text("Clear Cache")

@@ -131,13 +131,11 @@ class CaCertificateManager(private val context: Context) {
         }
     }
 
-    fun exportRootCaPem(): File {
+    fun getRootCaPemString(): String {
         ensureRootCa()
         val cert = synchronized(lock) { rootCaCert!! }
-        val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val outFile = File(exportsDir, EXPORT_FILENAME)
         val encoded = Base64.encodeToString(cert.encoded, Base64.NO_WRAP)
-        val pem = buildString {
+        return buildString {
             append("-----BEGIN CERTIFICATE-----\n")
             var idx = 0
             while (idx < encoded.length) {
@@ -147,7 +145,16 @@ class CaCertificateManager(private val context: Context) {
             }
             append("-----END CERTIFICATE-----\n")
         }
-        outFile.writeText(pem)
+    }
+
+    fun getRootCaPemBytes(): ByteArray {
+        return getRootCaPemString().toByteArray(Charsets.US_ASCII)
+    }
+
+    fun exportRootCaPem(): File {
+        val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val outFile = File(exportsDir, EXPORT_FILENAME)
+        outFile.writeText(getRootCaPemString())
         return outFile
     }
 
@@ -272,7 +279,7 @@ class CaCertificateManager(private val context: Context) {
 
     companion object {
         private const val CA_FILENAME = "pourdata_ca.p12"
-        private const val EXPORT_FILENAME = "pourdata-root-ca.crt"
+        private const val EXPORT_FILENAME = "pourdata-ca.crt"
         private const val CA_ALIAS = "pourdata_root_ca"
         private val CA_PASSWORD = "pourdata_ca_password".toCharArray()
         private val LEAF_PASSWORD = "pourdata_leaf".toCharArray()

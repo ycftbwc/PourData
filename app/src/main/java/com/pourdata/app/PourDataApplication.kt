@@ -16,6 +16,7 @@ import com.pourdata.app.proxy.HttpTrafficOptimizer
 import com.pourdata.app.proxy.LocalResponseCache
 import com.pourdata.app.rules.FilterListUpdateWorker
 import com.pourdata.app.rules.HeaderOptimizer
+import com.pourdata.app.rules.UrlTrackingParamStripper
 import com.pourdata.app.rules.WebFontFilter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,7 +63,10 @@ class PourDataContainer(context: Context) {
     }
 
     val localCdnEngine: LocalCdnEngine by lazy {
-        LocalCdnEngine(AndroidAssetProvider(appContext.assets))
+        LocalCdnEngine(
+            assetProvider = AndroidAssetProvider(appContext.assets),
+            allowVersionFallback = { settingsRepository.settings.value.localCdnAllowVersionFallback }
+        )
     }
 
     val webFontFilter: WebFontFilter by lazy {
@@ -117,6 +121,10 @@ class PourDataContainer(context: Context) {
             certPinningBypassManager.preloadEntries(pinEntries)
 
             statsRepository.seedDefaultFilterListsIfEmpty()
+
+            runCatching {
+                UrlTrackingParamStripper.loadFromAssets(appContext.assets)
+            }
         }
     }
 }

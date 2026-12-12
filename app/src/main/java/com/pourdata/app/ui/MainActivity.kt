@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -19,6 +20,7 @@ import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -28,12 +30,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import com.pourdata.app.vpn.PourDataVpnService
 import com.pourdata.app.vpn.VpnNotificationManager
 import com.pourdata.app.vpn.VpnStateHolder
-import java.io.File
 
 class MainActivity : ComponentActivity() {
 
@@ -69,6 +72,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             PourDataTheme {
                 var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+                val createCaCertLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.CreateDocument("application/x-x509-ca-cert")
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.exportCaCertToUri(uri)
+                    }
+                }
+                val fontScale = LocalDensity.current.fontScale
+                val screenWidthDp = LocalConfiguration.current.screenWidthDp
+                val useCompactNavLabel = fontScale > 1.3f || screenWidthDp < 360
 
                 Scaffold(
                     bottomBar = {
@@ -77,25 +90,53 @@ class MainActivity : ComponentActivity() {
                                 selected = selectedTab == 0,
                                 onClick = { selectedTab = 0 },
                                 icon = { Icon(Icons.Filled.Dashboard, contentDescription = "Dashboard") },
-                                label = { Text("Dashboard") }
+                                label = {
+                                    Text(
+                                        text = "Dashboard",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = if (useCompactNavLabel) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium
+                                    )
+                                }
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 1,
                                 onClick = { selectedTab = 1 },
                                 icon = { Icon(Icons.Filled.Tune, contentDescription = "Modules") },
-                                label = { Text("Modules") }
+                                label = {
+                                    Text(
+                                        text = "Modules",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = if (useCompactNavLabel) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium
+                                    )
+                                }
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 2,
                                 onClick = { selectedTab = 2 },
                                 icon = { Icon(Icons.Filled.Apps, contentDescription = "Apps") },
-                                label = { Text("Apps") }
+                                label = {
+                                    Text(
+                                        text = "Apps",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = if (useCompactNavLabel) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium
+                                    )
+                                }
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 3,
                                 onClick = { selectedTab = 3 },
                                 icon = { Icon(Icons.Filled.BugReport, contentDescription = "Diagnostics") },
-                                label = { Text("Diagnostics") }
+                                label = {
+                                    Text(
+                                        text = "Diagnostics",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = if (useCompactNavLabel) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium
+                                    )
+                                }
                             )
                         }
                     }
@@ -110,7 +151,7 @@ class MainActivity : ComponentActivity() {
                             2 -> AppsExceptionsScreen(viewModel = viewModel)
                             3 -> DiagnosticsBackupScreen(
                                 viewModel = viewModel,
-                                onExportCa = { viewModel.exportCaCert()?.let { shareExportedCaCert(it) } },
+                                onExportCa = { createCaCertLauncher.launch("pourdata-ca.crt") },
                                 onOpenSecuritySettings = { openSecuritySettings() }
                             )
                         }
@@ -143,17 +184,20 @@ class MainActivity : ComponentActivity() {
         ContextCompat.startForegroundService(this, startIntent)
     }
 
-    private fun shareExportedCaCert(file: File) {
-        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/x-x509-ca-cert"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivity(Intent.createChooser(shareIntent, "Export PourData CA Certificate"))
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshPrivateDnsStatus()
+        viewModel.refreshCaStatus()
     }
 
     private fun openSecuritySettings() {
-        startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+        try {
+            startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
+            } catch (_: Exception) {
+            }
+        }
     }
 }

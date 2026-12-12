@@ -4,8 +4,10 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
 import java.nio.charset.StandardCharsets
 
 class LocalCdnEngineTest {
@@ -97,5 +99,64 @@ class LocalCdnEngineTest {
         assertNull(engine.serve("example.com", "/jquery-3.7.1.min.js"))
         assertNull(engine.match("cdn.jsdelivr.net", "/npm/unknown-lib@1.0.0/index.js"))
         assertNull(engine.serve("cdn.jsdelivr.net", "/npm/unknown-lib@1.0.0/index.js"))
+    }
+
+    private fun fileAssetProvider(): AssetProvider {
+        val candidates = listOf(
+            File("app/src/main/assets"),
+            File("src/main/assets")
+        )
+        val assetsRoot = candidates.firstOrNull { File(it, "localcdn/mappings.json").exists() }
+            ?: error("Could not locate app/src/main/assets/localcdn/mappings.json")
+        return AssetProvider { assetPath ->
+            val file = File(assetsRoot, assetPath)
+            if (file.isFile) file.readBytes() else null
+        }
+    }
+
+    @Test
+    fun `mappings json loads multiple hosts and serves jsm with javascript content type`() {
+        val realEngine = LocalCdnEngine(fileAssetProvider())
+        assertTrue(realEngine.supportedHostCount() >= 20)
+        assertTrue(realEngine.mappingCount() >= 100)
+
+        val jqGoogle = realEngine.serve("ajax.googleapis.com", "/ajax/libs/jquery/3.7.1/jquery.min.js")
+        assertNotNull(jqGoogle)
+        assertEquals(200, jqGoogle!!.statusCode)
+        assertEquals("application/javascript; charset=utf-8", jqGoogle.contentType)
+        assertEquals("*", jqGoogle.headers["Access-Control-Allow-Origin"])
+        assertEquals("jquery", jqGoogle.libraryName)
+
+        val jqCode = realEngine.serve("code.jquery.com", "/jquery-3.7.1.min.js?ver=123")
+        assertNotNull(jqCode)
+        assertEquals(200, jqCode!!.statusCode)
+        assertEquals("application/javascript; charset=utf-8", jqCode.contentType)
+
+        val lodashCdnjs = realEngine.serve("cdnjs.cloudflare.com", "/ajax/libs/lodash.js/4.17.21/lodash.min.js")
+        assertNotNull(lodashCdnjs)
+        assertEquals(200, lodashCdnjs!!.statusCode)
+        assertEquals("application/javascript; charset=utf-8", lodashCdnjs.contentType)
+
+        val bsJsdelivr = realEngine.serve("cdn.jsdelivr.net", "/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css")
+        assertNotNull(bsJsdelivr)
+        assertEquals(200, bsJsdelivr!!.statusCode)
+        assertEquals("text/css; charset=utf-8", bsJsdelivr.contentType)
+    }
+
+    @Test
+    fun `sri safe default returns null for unbundled version when fallback is disabled`() {
+        val strictEngine = LocalCdnEngine(fileAssetProvider(), allowVersionFallback = { false })
+        val match = strictEngine.match("ajax.googleapis.com", "/ajax/libs/jquery/3.99.99/jquery.min.js")
+        assertNull(match)
+    }
+
+    @Test
+    fun `version fallback serves closest bundled version when enabled`() {
+        val fallbackEngine = LocalCdnEngine(fileAssetProvider(), allowVersionFallback = { true })
+        val response = fallbackEngine.serve("ajax.googleapis.com", "/ajax/libs/jquery/3.99.99/jquery.min.js")
+        assertNotNull(response)
+        assertEquals(200, response!!.statusCode)
+        assertEquals("application/javascript; charset=utf-8", response.contentType)
+        assertEquals("jquery", response.libraryName)
     }
 }

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -40,6 +41,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -59,9 +62,18 @@ fun DiagnosticsBackupScreen(
 ) {
     val caCertInstalled by viewModel.caCertInstalled.collectAsState()
     val caFingerprint by viewModel.caFingerprint.collectAsState()
+    val caExportFeedback by viewModel.caExportFeedback.collectAsState()
+    val vpnStatus by viewModel.vpnStatus.collectAsState()
+    val settings by viewModel.settings.collectAsState()
+    val detectedPrivateDns by viewModel.privateDnsStatus.collectAsState()
     val blocklistDomainCount by viewModel.blocklistDomainCount.collectAsState()
     val filterLists by viewModel.filterLists.collectAsState()
     val recentLogs by viewModel.recentLogs.collectAsState()
+
+    val fontScale = LocalDensity.current.fontScale
+    val configuration = LocalConfiguration.current
+    val isCompactOrHighScale = fontScale >= 1.3f || configuration.screenWidthDp < 360
+    val privateDns = if (vpnStatus.isRunning) vpnStatus.privateDnsStatus else detectedPrivateDns
 
     var showExportDialog by remember { mutableStateOf(false) }
     var exportedJson by remember { mutableStateOf("") }
@@ -133,29 +145,62 @@ fun DiagnosticsBackupScreen(
                 )
 
                 Text(
-                    text = "To enable Mode 2 Deep HTTPS Optimization:\n" +
-                        "1. Tap 'Export Root CA (.crt)' to save the certificate.\n" +
-                        "2. Tap 'Open Android Security Settings' -> Encryption & credentials -> Install a certificate -> CA certificate.\n" +
-                        "3. Select the exported .crt file, then tap 'Re-check Status'.",
+                    text = "To enable Mode 2 Deep HTTPS Optimization (Android 11+):\n" +
+                        "1. Tap 'Save CA Certificate (.crt)' to save pourdata-ca.crt to Downloads/Files.\n" +
+                        "2. Tap 'Install Certificate (Settings)' -> Security -> Encryption & credentials -> Install a certificate -> CA certificate -> Install anyway, and pick pourdata-ca.crt.\n" +
+                        "3. Return here and tap 'Re-check Status'.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = onExportCa,
-                        modifier = Modifier.weight(1f)
+                if (caExportFeedback != null) {
+                    Text(
+                        text = caExportFeedback!!,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (caExportFeedback!!.startsWith("Saved")) {
+                            Color(0xFF2E7D32)
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                if (isCompactOrHighScale) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Export Root CA (.crt)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Button(
+                            onClick = onExportCa,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Save CA Certificate (.crt)")
+                        }
+                        OutlinedButton(
+                            onClick = onOpenSecuritySettings,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Install Certificate (Settings)")
+                        }
                     }
-                    OutlinedButton(
-                        onClick = onOpenSecuritySettings,
-                        modifier = Modifier.weight(1f)
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Security Settings", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Button(
+                            onClick = onExportCa,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Save CA Certificate (.crt)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenSecuritySettings,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Install Certificate (Settings)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
 
@@ -167,6 +212,15 @@ fun DiagnosticsBackupScreen(
                 }
             }
         }
+
+        // Private DNS Status & Compatibility Card
+        PrivateDnsInfoCard(
+            status = privateDns,
+            settings = settings,
+            onBlockDohDotChanged = { block ->
+                viewModel.updateSettings { it.copy(blockDohDot = block) }
+            }
+        )
 
         // Filterlist Status Card
         Card(
@@ -253,28 +307,55 @@ fun DiagnosticsBackupScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = {
-                            exportedJson = viewModel.exportSettingsJson()
-                            showExportDialog = true
-                        },
-                        modifier = Modifier.weight(1f)
+                if (isCompactOrHighScale) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Export JSON")
+                        Button(
+                            onClick = {
+                                exportedJson = viewModel.exportSettingsJson()
+                                showExportDialog = true
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Export JSON")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                importJsonInput = ""
+                                importFeedback = null
+                                showImportDialog = true
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Import JSON")
+                        }
                     }
-                    OutlinedButton(
-                        onClick = {
-                            importJsonInput = ""
-                            importFeedback = null
-                            showImportDialog = true
-                        },
-                        modifier = Modifier.weight(1f)
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Import JSON")
+                        Button(
+                            onClick = {
+                                exportedJson = viewModel.exportSettingsJson()
+                                showExportDialog = true
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Export JSON")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                importJsonInput = ""
+                                importFeedback = null
+                                showImportDialog = true
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Import JSON")
+                        }
                     }
                 }
             }
@@ -351,7 +432,7 @@ fun DiagnosticsBackupScreen(
                     readOnly = true,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(220.dp)
+                        .heightIn(min = 140.dp, max = 260.dp)
                 )
             },
             confirmButton = {
@@ -384,7 +465,7 @@ fun DiagnosticsBackupScreen(
                         placeholder = { Text("Paste exported JSON here...") },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(200.dp)
+                            .heightIn(min = 140.dp, max = 260.dp)
                     )
                     if (importFeedback != null) {
                         Text(
@@ -442,7 +523,9 @@ private fun ConnectionLogRow(log: ConnectionLogEntity) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
             ) {
                 Surface(
                     shape = RoundedCornerShape(50),
@@ -459,7 +542,7 @@ private fun ConnectionLogRow(log: ConnectionLogEntity) {
                     text = log.host,
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.Medium,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }

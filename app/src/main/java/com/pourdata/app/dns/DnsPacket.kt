@@ -32,6 +32,8 @@ data class ParsedDnsQuery(
 object DnsPacket {
     const val TYPE_A = 1
     const val TYPE_AAAA = 28
+    const val TYPE_SVCB = 64
+    const val TYPE_HTTPS = 65
     const val CLASS_IN = 1
 
     private const val HEADER_SIZE = 12

@@ -6,11 +6,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,6 +38,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -48,14 +52,19 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.pourdata.app.data.AppSettings
 import com.pourdata.app.data.DailyStatEntity
 import com.pourdata.app.data.TopSavingItem
+import com.pourdata.app.vpn.PrivateDnsStatus
 import com.pourdata.app.vpn.VpnMode
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DashboardScreen(
     viewModel: PourDataViewModel,
@@ -67,9 +76,15 @@ fun DashboardScreen(
     val last14Days by viewModel.last14Days.collectAsState()
     val topApps by viewModel.topApps.collectAsState()
     val topDomains by viewModel.topDomains.collectAsState()
+    val detectedPrivateDns by viewModel.privateDnsStatus.collectAsState()
+
+    val fontScale = LocalDensity.current.fontScale
+    val configuration = LocalConfiguration.current
+    val isCompactOrHighScale = fontScale >= 1.3f || configuration.screenWidthDp < 360
 
     val isRunning = vpnStatus.isRunning
     val effectiveMode = if (settings.deepOptimizationEnabled) VpnMode.DEEP_OPTIMIZATION else VpnMode.DNS_ONLY
+    val privateDns = if (isRunning) vpnStatus.privateDnsStatus else detectedPrivateDns
 
     Column(
         modifier = Modifier
@@ -101,10 +116,10 @@ fun DashboardScreen(
                 modifier = Modifier.padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -178,64 +193,114 @@ fun DashboardScreen(
             }
         }
 
-        // Live Stats Grid (2-column cards)
+        // Private DNS Status & Compatibility Card
+        PrivateDnsInfoCard(
+            status = privateDns,
+            settings = settings,
+            onBlockDohDotChanged = { block ->
+                viewModel.updateSettings { it.copy(blockDohDot = block) }
+            }
+        )
+
+        // Live Stats Grid (adaptive 1-col or 2-col cards)
         Text(
             text = "Live Session Savings",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold
         )
 
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+        if (isCompactOrHighScale) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 StatCard(
                     title = "Data Saved",
                     value = formatBytes(sessionStats.bytesSaved),
                     icon = Icons.Rounded.DataSaverOn,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth()
                 )
                 StatCard(
                     title = "Time Saved",
                     value = formatLatency(sessionStats.latencySavedMs),
                     icon = Icons.Rounded.Speed,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth()
                 )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
                 StatCard(
                     title = "Trackers Blocked",
                     value = sessionStats.trackersBlocked.toString(),
                     icon = Icons.Rounded.Block,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth()
                 )
                 StatCard(
                     title = "LocalCDN Hits",
                     value = sessionStats.localCdnHits.toString(),
                     icon = Icons.Rounded.Bolt,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth()
                 )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
                 StatCard(
                     title = "Fonts Dropped",
                     value = sessionStats.fontsDropped.toString(),
                     icon = Icons.Rounded.FontDownloadOff,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth()
                 )
                 StatCard(
                     title = "Params Stripped",
                     value = sessionStats.paramsStripped.toString(),
                     icon = Icons.Rounded.LinkOff,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth()
                 )
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    StatCard(
+                        title = "Data Saved",
+                        value = formatBytes(sessionStats.bytesSaved),
+                        icon = Icons.Rounded.DataSaverOn,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StatCard(
+                        title = "Time Saved",
+                        value = formatLatency(sessionStats.latencySavedMs),
+                        icon = Icons.Rounded.Speed,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    StatCard(
+                        title = "Trackers Blocked",
+                        value = sessionStats.trackersBlocked.toString(),
+                        icon = Icons.Rounded.Block,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StatCard(
+                        title = "LocalCDN Hits",
+                        value = sessionStats.localCdnHits.toString(),
+                        icon = Icons.Rounded.Bolt,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    StatCard(
+                        title = "Fonts Dropped",
+                        value = sessionStats.fontsDropped.toString(),
+                        icon = Icons.Rounded.FontDownloadOff,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StatCard(
+                        title = "Params Stripped",
+                        value = sessionStats.paramsStripped.toString(),
+                        icon = Icons.Rounded.LinkOff,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
 
@@ -304,21 +369,27 @@ private fun StatCard(
                     text = title,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
             Text(
                 text = value,
                 style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DailySavingsChartCard(days: List<DailyStatEntity>) {
+    val fontScale = LocalDensity.current.fontScale
+    val chartHeight = (130 * fontScale.coerceIn(1f, 1.5f)).dp
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp)
@@ -328,7 +399,7 @@ private fun DailySavingsChartCard(days: List<DailyStatEntity>) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(140.dp),
+                        .heightIn(min = 120.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -342,9 +413,10 @@ private fun DailySavingsChartCard(days: List<DailyStatEntity>) {
                 val barColor = MaterialTheme.colorScheme.primary
                 val trackColor = MaterialTheme.colorScheme.surfaceVariant
 
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
                         text = "Peak: ${formatBytes(maxBytes)}",
@@ -364,7 +436,7 @@ private fun DailySavingsChartCard(days: List<DailyStatEntity>) {
                 Canvas(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(130.dp)
+                        .height(chartHeight)
                 ) {
                     val count = days.size.coerceAtLeast(1)
                     val slotWidth = size.width / count
@@ -431,7 +503,9 @@ private fun TopSavingsCard(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
                         ) {
                             Icon(
                                 imageVector = icon,
@@ -465,6 +539,109 @@ private fun TopSavingsCard(
                         HorizontalDivider()
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PrivateDnsInfoCard(
+    status: PrivateDnsStatus,
+    settings: AppSettings,
+    onBlockDohDotChanged: (Boolean) -> Unit
+) {
+    val statusLabel = when {
+        status.isActive && status.isStrictMode ->
+            "Private DNS: Strict Mode (${status.serverName})"
+        status.isActive ->
+            "Private DNS: Automatic (DoT :853 Active)"
+        else ->
+            "Private DNS: Off / Standard DNS"
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (status.isActive) {
+                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+            }
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = statusLabel,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "When Android Private DNS (DNS-over-TLS on port 853) is active, queries are encrypted before entering the VPN tunnel so port-53 DNS filtering cannot inspect them.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Text(
+                text = "Private DNS compatibility",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = !settings.blockDohDot,
+                    onClick = { onBlockDohDotChanged(false) }
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Pass through DoT untouched (Default — Connectivity Guaranteed)",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "Allows TCP/853 through protected sockets so Private DNS works normally.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = settings.blockDohDot,
+                    onClick = { onBlockDohDotChanged(true) }
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Block port 853 to force plaintext DNS fallback",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "Sends TCP RST on port 853 so Automatic Private DNS falls back to in-tunnel port 53 filtering.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (settings.blockDohDot && status.isStrictMode) {
+                Text(
+                    text = "Warning: Strict-mode Private DNS (${status.serverName}) will fail to connect if port 853 is blocked.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }

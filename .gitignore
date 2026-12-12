@@ -15,6 +15,9 @@ captures/
 # Logs and orchestration
 .logs/
 ORCH_PROMPT.md
+TASK.md
+TASK2.md
+.ref/
 
 # Android binaries & signing keys
 *.apk
@@ -24,5 +27,3 @@ ORCH_PROMPT.md
 
 # macOS
 .DS_Store
-.logs/
-ORCH_PROMPT.md

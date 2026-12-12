@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class RulesEngineTest {
 
@@ -114,5 +115,68 @@ class RulesEngineTest {
             ),
             parsed
         )
+    }
+
+    @Test
+    fun bundledTrackingParamsAssetStripsAmazonYouTubeAndGenericTrackers() {
+        val assetFile = File("app/src/main/assets/rules/tracking_params.json")
+            .takeIf { it.exists() }
+            ?: File("src/main/assets/rules/tracking_params.json")
+        assertTrue("Expected tracking_params.json to exist", assetFile.exists())
+
+        try {
+            UrlTrackingParamStripper.loadFromJson(assetFile.readText())
+
+            // Amazon: ref_, pd_rd_*, pf_rd_* stripped while keeping functional path/params
+            val amazonUrl = "https://www.amazon.com/dp/B08N5WRWNW?keywords=laptop&ref_=nav_ya_signin&pd_rd_w=abc&pf_rd_p=xyz&th=1"
+            val amazonResult = UrlTrackingParamStripper.stripTrackingParams(amazonUrl)
+            assertEquals("https://www.amazon.com/dp/B08N5WRWNW?keywords=laptop&th=1", amazonResult.cleanedUrl)
+            assertEquals(3, amazonResult.strippedCount)
+
+            // YouTube: si and pp stripped while keeping v= and t=
+            val youtubeUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s&si=share123&pp=ygU"
+            val youtubeResult = UrlTrackingParamStripper.stripTrackingParams(youtubeUrl)
+            assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s", youtubeResult.cleanedUrl)
+            assertEquals(2, youtubeResult.strippedCount)
+
+            // Generic: utm_*, fbclid, gclid, igshid stripped while keeping id=, q=, page=
+            val genericUrl = "https://example.org/search?id=10&q=kotlin&page=2&utm_source=news&fbclid=fb1&gclid=g1&igshid=ig1"
+            val genericResult = UrlTrackingParamStripper.stripTrackingParams(genericUrl)
+            assertEquals("https://example.org/search?id=10&q=kotlin&page=2", genericResult.cleanedUrl)
+            assertEquals(4, genericResult.strippedCount)
+        } finally {
+            UrlTrackingParamStripper.resetToDefaults()
+        }
+    }
+
+    @Test
+    fun providerExceptionsAreHonored() {
+        val customJson = """
+            {
+              "globalExact": ["fbclid"],
+              "globalRegex": ["^utm_.*"],
+              "providers": [
+                {
+                  "name": "example_provider",
+                  "urlPattern": "^https?://example\\.com/",
+                  "rules": ["^ref$"],
+                  "exceptions": ["^https?://example\\.com/oauth/"]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        try {
+            UrlTrackingParamStripper.loadFromJson(customJson)
+
+            val normal = UrlTrackingParamStripper.stripTrackingParams("https://example.com/item?id=1&ref=aff")
+            assertEquals("https://example.com/item?id=1", normal.cleanedUrl)
+
+            val excepted = UrlTrackingParamStripper.stripTrackingParams("https://example.com/oauth/callback?id=1&ref=aff")
+            assertEquals("https://example.com/oauth/callback?id=1&ref=aff", excepted.cleanedUrl)
+            assertEquals(0, excepted.strippedCount)
+        } finally {
+            UrlTrackingParamStripper.resetToDefaults()
+        }
     }
 }

@@ -10,7 +10,7 @@ PourData is a zero-root Android bandwidth-saving and privacy VPN. It operates in
 
 ### Mode 1: Zero-MITM System-Wide VPN (Default Active, No CA Required)
 - **Local `VpnService` (`tun0`)**: Captures IPv4 and IPv6 traffic using a non-blocking NIO/coroutine packet loop. Calls `addDisallowedApplication("com.pourdata.app")` to prevent routing loops.
-- **DNS Sinkhole**: Intercepts UDP/TCP port 53 packets inside `tun0` and resolves ad, tracker, analytics, and telemetry domains locally (`0.0.0.0` / `::` or `NXDOMAIN`) at ~0ms latency using bundled and updatable filterlists (e.g., Peter Lowe, HaGeZi). Optionally blocks DoT (TCP 853) and known DoH endpoints to prevent silent sinkhole bypass.
+- **DNS Sinkhole & Private DNS Compatibility**: Intercepts UDP/TCP port 53 packets inside `tun0` and resolves ad, tracker, analytics, and telemetry domains locally (`0.0.0.0` / `::` or `NXDOMAIN`) at ~0ms latency using bundled and updatable filterlists (e.g., Peter Lowe, HaGeZi). DoT/DoH blocking is **disabled by default** (`blockDohDot = false`) for Private DNS compatibility: `PrivateDnsDetector` detects active Android Private DNS, while `TcpRelayManager` and `UdpRelayManager` provide full IPv4/IPv6 relay (passing `TCP/853` through protected sockets and forwarding `A`/`AAAA`/`HTTPS`/`SVCB` bootstrap queries upstream). Optionally, users can enable port 853 blocking to force Automatic Private DNS to fall back to port-53 DNS.
 - **Per-App Firewall & Metered Control**: Resolves owning app UID/package via `ConnectivityManager.getConnectionOwnerUid` (Android Q+) and enforces per-app Wi-Fi/Cellular/VPN-bypass rules.
 
 ### Mode 2: Deep HTTP/HTTPS Bandwidth Optimizer (Optional Opt-In, User Root CA)
@@ -18,9 +18,9 @@ PourData is a zero-root Android bandwidth-saving and privacy VPN. It operates in
 - **Selective QUIC Drop**: Drops UDP 443 (QUIC) for non-bypassed apps in Mode 2 so HTTP/3 cleanly falls back to HTTP/2 over TCP where optimizations apply.
 - **Optimization Modules**:
   - **Header Optimization**: Injects `Save-Data: on`, upgrades image `Accept` headers to `image/avif,image/webp,*/*;q=0.8`, and preserves the native Android `User-Agent`.
-  - **LocalCDN**: Serves popular JS/CSS libraries (jQuery, Bootstrap, Font Awesome, Vue, React, Lodash, etc.) from `assets/localcdn/` with `200 OK` and CORS headers at 0 bytes cellular cost.
+  - **LocalCDN**: Serves popular JS/CSS libraries (45+ CDN domains, 1,400+ path patterns) from `assets/localcdn/` using `assets/localcdn/mappings.json` with `200 OK` and CORS headers at 0 bytes cellular cost.
   - **Web Font Dropper**: Blocks external `.woff2`/`.woff`/`.ttf`/`.otf` requests while whitelisting icon fonts (Font Awesome, Material Icons/Symbols, Bootstrap Icons, Ionicons).
-  - **URL Tracking Parameter Stripper**: Strips `utm_*`, `fbclid`, `gclid`, `dclid`, `msclkid`, `mc_eid`, `igshid`, `twclid`, `si`, etc. on outbound GET navigations.
+  - **URL Tracking Parameter Stripper**: Strips tracking query parameters on outbound GET navigations using `assets/rules/tracking_params.json` (ClearURLs, AdGuard, and uBlock Origin rules).
   - **Image Recompression**: Recompresses large JPEG/PNG responses to WebP/AVIF on-device when enabled.
   - **Local Static Asset Cache**: Caches cacheable static assets on disk to eliminate redundant fetches.
 

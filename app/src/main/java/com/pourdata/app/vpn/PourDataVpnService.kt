@@ -38,6 +38,8 @@ class PourDataVpnService : VpnService() {
     private var notificationJob: Job? = null
     private var rulesObserverJob: Job? = null
     private var localProxyServer: LocalTlsProxyServer? = null
+    private var tcpRelayManager: TcpRelayManager? = null
+    private var udpRelayManager: UdpRelayManager? = null
 
     private val appRulesCache = ConcurrentHashMap<String, AppRuleEntity>()
     private val writeLock = Any()
@@ -184,7 +186,8 @@ class PourDataVpnService : VpnService() {
                 isRunning = true,
                 isPaused = isPaused,
                 mode = mode,
-                proxyPort = proxyPort
+                proxyPort = proxyPort,
+                privateDnsStatus = PrivateDnsDetector.detect(this)
             )
         }
 
@@ -201,8 +204,25 @@ class PourDataVpnService : VpnService() {
         val forwarder = DnsUpstreamForwarder(
             primaryDns = container.settingsRepository.settings.value.upstreamDns.ifBlank { "1.1.1.1" },
             fallbackDns = "8.8.8.8",
-            protectSocket = { socket -> protect(socket) }
+            protectSocket = { socket -> protect(socket) },
+            protectTcpSocket = { socket -> protect(socket) }
         )
+
+        tcpRelayManager?.closeAll()
+        udpRelayManager?.closeAll()
+        val tcpRelay = TcpRelayManager(
+            scope = serviceScope,
+            protectSocket = { socket -> protect(socket) },
+            writeTunPacket = { pkt -> writeTunPacket(output, pkt) },
+            upstreamDnsProvider = { container.settingsRepository.settings.value.upstreamDns.ifBlank { "1.1.1.1" } }
+        )
+        val udpRelay = UdpRelayManager(
+            scope = serviceScope,
+            protectSocket = { socket -> protect(socket) },
+            writeTunPacket = { pkt -> writeTunPacket(output, pkt) }
+        )
+        tcpRelayManager = tcpRelay
+        udpRelayManager = udpRelay
 
         packetLoopJob?.cancel()
         packetLoopJob = serviceScope.launch {
@@ -270,6 +290,7 @@ class PourDataVpnService : VpnService() {
                             // Forward DNS query to upstream
                             serviceScope.launch {
                                 val upstreamResponse = forwarder.forwardUdpQuery(dnsPayload)
+                                    ?: forwarder.forwardTcpQuery(dnsPayload)
                                 if (upstreamResponse != null) {
                                     val responsePacket = IpPacketParser.buildUdpResponsePacket(packetInfo, upstreamResponse)
                                     writeTunPacket(output, responsePacket)
@@ -284,6 +305,18 @@ class PourDataVpnService : VpnService() {
                 if (packetInfo.protocol == PROTO_TCP && packetInfo.dstPort == PORT_DOT &&
                     settings.dnsAdBlockerEnabled && settings.blockDohDot && !isPaused
                 ) {
+                    val rstPacket = IpPacketParser.buildTcpPacket(
+                        ipVersion = packetInfo.ipVersion,
+                        srcAddress = packetInfo.dstAddress,
+                        dstAddress = packetInfo.srcAddress,
+                        srcPort = packetInfo.dstPort,
+                        dstPort = packetInfo.srcPort,
+                        seq = 0L,
+                        ack = (packetInfo.tcpSeq + packetInfo.payloadLength + if ((packetInfo.tcpFlags and TCP_SYN) != 0) 1L else 0L) and 0xFFFF_FFFFL,
+                        flags = TCP_RST or TCP_ACK,
+                        window = 0
+                    )
+                    writeTunPacket(output, rstPacket)
                     container.statsRepository.recordEvent(
                         appPackage = appPackage,
                         host = packetInfo.dstAddress.hostAddress ?: "dot",
@@ -302,6 +335,12 @@ class PourDataVpnService : VpnService() {
                     if (!isMitmBypass) {
                         continue
                     }
+                }
+
+                // Relay TCP & UDP traffic through protected sockets
+                when (packetInfo.protocol) {
+                    PROTO_TCP -> tcpRelay.handlePacket(packetInfo, buffer)
+                    PROTO_UDP -> udpRelay.handlePacket(packetInfo, buffer)
                 }
             }
         }
@@ -329,6 +368,15 @@ class PourDataVpnService : VpnService() {
     private fun refreshNotification() {
         val container = PourDataApplication.container
         val stats = container.statsRepository.sessionStats.value
+        val activeSessions = (tcpRelayManager?.activeSessionCount() ?: 0) +
+            (udpRelayManager?.activeSessionCount() ?: 0)
+        val privateDns = PrivateDnsDetector.detect(this)
+        VpnStateHolder.update {
+            it.copy(
+                activeSessions = activeSessions,
+                privateDnsStatus = privateDns
+            )
+        }
         val status = VpnStateHolder.status.value
         notificationManager.updateNotification(
             status = status,
@@ -344,6 +392,11 @@ class PourDataVpnService : VpnService() {
         notificationJob = null
         rulesObserverJob?.cancel()
         rulesObserverJob = null
+
+        tcpRelayManager?.closeAll()
+        tcpRelayManager = null
+        udpRelayManager?.closeAll()
+        udpRelayManager = null
 
         localProxyServer?.stop()
         localProxyServer = null

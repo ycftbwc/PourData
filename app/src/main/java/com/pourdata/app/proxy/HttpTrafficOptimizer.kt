@@ -80,18 +80,19 @@ class HttpTrafficOptimizer(
             if (cdnResp != null) {
                 val headers = linkedMapOf(
                     "Content-Type" to cdnResp.contentType,
-                    "Content-Length" to cdnResp.bytes.size.toString(),
+                    "Content-Length" to cdnResp.body.size.toString(),
+                    "Access-Control-Allow-Origin" to "*",
                     "X-PourData-Source" to "local-cdn",
                     "Connection" to "close"
                 )
-                writeHttpResponse(clientOut, "HTTP/1.1 200 OK", headers, cdnResp.bytes)
+                writeHttpResponse(clientOut, "HTTP/1.1 200 OK", headers, cdnResp.body)
                 statsRepository.recordEvent(
                     appPackage = appPackage,
                     host = hostHeader,
                     path = path,
                     action = "LOCAL_CDN_HIT",
                     reason = cdnResp.libraryName,
-                    bytesSaved = cdnResp.bytes.size.toLong(),
+                    bytesSaved = cdnResp.body.size.toLong(),
                     latencySavedMs = 45L,
                     localCdnDelta = 1L
                 )

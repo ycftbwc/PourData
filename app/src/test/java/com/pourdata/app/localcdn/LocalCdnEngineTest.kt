@@ -137,7 +137,7 @@ class LocalCdnEngineTest {
         assertEquals(200, lodashCdnjs!!.statusCode)
         assertEquals("application/javascript; charset=utf-8", lodashCdnjs.contentType)
 
-        val bsJsdelivr = realEngine.serve("cdn.jsdelivr.net", "/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css")
+        val bsJsdelivr = realEngine.serve("cdn.jsdelivr.net", "/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css")
         assertNotNull(bsJsdelivr)
         assertEquals(200, bsJsdelivr!!.statusCode)
         assertEquals("text/css; charset=utf-8", bsJsdelivr.contentType)

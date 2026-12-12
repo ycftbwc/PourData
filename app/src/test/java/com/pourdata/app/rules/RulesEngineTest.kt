@@ -128,9 +128,9 @@ class RulesEngineTest {
             UrlTrackingParamStripper.loadFromJson(assetFile.readText())
 
             // Amazon: ref_, pd_rd_*, pf_rd_* stripped while keeping functional path/params
-            val amazonUrl = "https://www.amazon.com/dp/B08N5WRWNW?keywords=laptop&ref_=nav_ya_signin&pd_rd_w=abc&pf_rd_p=xyz&th=1"
+            val amazonUrl = "https://www.amazon.com/dp/B08N5WRWNW?k=laptop&ref_=nav_ya_signin&pd_rd_w=abc&pf_rd_p=xyz&psc=1"
             val amazonResult = UrlTrackingParamStripper.stripTrackingParams(amazonUrl)
-            assertEquals("https://www.amazon.com/dp/B08N5WRWNW?keywords=laptop&th=1", amazonResult.cleanedUrl)
+            assertEquals("https://www.amazon.com/dp/B08N5WRWNW?k=laptop&psc=1", amazonResult.cleanedUrl)
             assertEquals(3, amazonResult.strippedCount)
 
             // YouTube: si and pp stripped while keeping v= and t=

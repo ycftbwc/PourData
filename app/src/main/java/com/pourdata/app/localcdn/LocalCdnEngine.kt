@@ -106,7 +106,7 @@ class LocalCdnEngine(
                 assetPath = "localcdn/fontawesome-6.5.2.min.css",
                 contentType = CSS_CONTENT_TYPE,
                 estimatedBytesSaved = 100_000L,
-                pathRegex = Regex(""".*/(fontawesome[^/]*/all\.min\.css|font-awesome[^/]*\.min\.css)$""", RegexOption.IGNORE_CASE)
+                pathRegex = Regex(""".*/(font-?awesome.*/all\.min\.css|font-?awesome[^/]*\.min\.css)$""", RegexOption.IGNORE_CASE)
             ),
             CdnRule(
                 libraryName = "Axios",

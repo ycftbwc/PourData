@@ -24,3 +24,5 @@ ORCH_PROMPT.md
 
 # macOS
 .DS_Store
+.logs/
+ORCH_PROMPT.md

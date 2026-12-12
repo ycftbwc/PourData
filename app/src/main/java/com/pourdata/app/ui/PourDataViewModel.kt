@@ -166,7 +166,7 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun exportCaCert(): File? {
-        return container.caCertificateManager.exportCaCertificateToCache()
+        return container.caCertificateManager.exportRootCaPem()
     }
 
     fun triggerFilterListUpdate() {
@@ -181,17 +181,18 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
     fun toggleFilterList(list: FilterListEntity, enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             db.filterListDao().upsert(list.copy(enabled = enabled))
-            container.dnsSinkholeEngine.reloadFromDatabase()
+            val cachedDomains = com.pourdata.app.rules.FilterListUpdateWorker.loadCachedDomains(getApplication())
+            container.dnsSinkholeEngine.loadBlocklist(cachedDomains)
             _blocklistDomainCount.value = container.dnsSinkholeEngine.blocklistSize()
         }
     }
 
     fun exportSettingsJson(): String {
-        return container.settingsRepository.exportJson()
+        return container.settingsRepository.exportToJson()
     }
 
     fun importSettingsJson(json: String): Boolean {
-        return container.settingsRepository.importJson(json)
+        return container.settingsRepository.importFromJson(json)
     }
 
     fun refreshInstalledApps() {

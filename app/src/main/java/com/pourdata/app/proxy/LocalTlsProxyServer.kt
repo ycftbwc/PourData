@@ -133,7 +133,8 @@ class LocalTlsProxyServer(
                     val sslContext = caCertificateManager.createServerSslContext(sni)
                     val sslSocket = sslContext.socketFactory.createSocket(
                         client,
-                        pushbackIn,
+                        sni,
+                        targetPort,
                         true
                     ) as SSLSocket
                     sslSocket.useClientMode = false

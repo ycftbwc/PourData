@@ -32,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +46,7 @@ import com.pourdata.app.data.AppRuleEntity
 import com.pourdata.app.data.BypassHostEntity
 import com.pourdata.app.data.DomainRuleEntity
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppsExceptionsScreen(viewModel: PourDataViewModel) {
     var selectedTab by remember { mutableIntStateOf(0) }

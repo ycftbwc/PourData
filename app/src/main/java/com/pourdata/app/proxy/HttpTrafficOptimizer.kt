@@ -106,8 +106,7 @@ class HttpTrafficOptimizer(
                 .firstOrNull { it.key.equals("Accept", ignoreCase = true) }
                 ?.value
             val fontDecision = webFontFilter.evaluate(
-                host = hostHeader,
-                path = path,
+                url = if (isTls) "https://$hostHeader$path" else "http://$hostHeader$path",
                 acceptHeader = acceptHeader,
                 keepIconFonts = settings.keepIconFonts
             )
@@ -173,7 +172,7 @@ class HttpTrafficOptimizer(
         // 6. Optimize headers (preserving native User-Agent)
         val outboundHeaders = if (settings.headerOptimizationEnabled) {
             headerOptimizer.optimizeRequestHeaders(
-                originalHeaders = request.headers,
+                headers = request.headers,
                 path = path,
                 enableSaveData = true,
                 enableModernImageAccept = true

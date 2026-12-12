@@ -131,6 +131,11 @@ class CaCertificateManager(private val context: Context) {
         }
     }
 
+    fun getRootCaCertificate(): X509Certificate {
+        ensureRootCa()
+        return synchronized(lock) { rootCaCert!! }
+    }
+
     fun getRootCaPemString(): String {
         ensureRootCa()
         val cert = synchronized(lock) { rootCaCert!! }

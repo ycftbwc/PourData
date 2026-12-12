@@ -16,6 +16,7 @@ import com.pourdata.app.data.DomainRuleEntity
 import com.pourdata.app.data.FilterListEntity
 import com.pourdata.app.data.SessionStats
 import com.pourdata.app.data.TopSavingItem
+import com.pourdata.app.proxy.RootCaInstaller
 import com.pourdata.app.vpn.PrivateDnsDetector
 import com.pourdata.app.vpn.PrivateDnsStatus
 import com.pourdata.app.vpn.VpnStateHolder
@@ -96,6 +97,18 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
 
     private val _caExportFeedback = MutableStateFlow<String?>(null)
     val caExportFeedback: StateFlow<String?> = _caExportFeedback.asStateFlow()
+
+    private val _rootAvailable = MutableStateFlow<Boolean?>(null)
+    val rootAvailable: StateFlow<Boolean?> = _rootAvailable.asStateFlow()
+
+    private val _rootCheckInProgress = MutableStateFlow(false)
+    val rootCheckInProgress: StateFlow<Boolean> = _rootCheckInProgress.asStateFlow()
+
+    private val _rootInstallInProgress = MutableStateFlow(false)
+    val rootInstallInProgress: StateFlow<Boolean> = _rootInstallInProgress.asStateFlow()
+
+    private val _rootInstallResult = MutableStateFlow<RootCaInstaller.InstallResult?>(null)
+    val rootInstallResult: StateFlow<RootCaInstaller.InstallResult?> = _rootInstallResult.asStateFlow()
 
     init {
         refreshCaStatus()
@@ -209,6 +222,43 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
                 "Failed to save CA certificate: ${e.message ?: "unknown error"}"
             }
             _caExportFeedback.value = result
+        }
+    }
+
+    fun checkRootAvailability(force: Boolean = false) {
+        if (!force && _rootAvailable.value != null) return
+        if (_rootCheckInProgress.value) return
+        viewModelScope.launch {
+            _rootCheckInProgress.value = true
+            try {
+                _rootAvailable.value = RootCaInstaller.isRootAvailable()
+            } finally {
+                _rootCheckInProgress.value = false
+            }
+        }
+    }
+
+    fun installCaWithRoot() {
+        if (_rootInstallInProgress.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _rootInstallInProgress.value = true
+            _rootInstallResult.value = null
+            try {
+                val cert = container.caCertificateManager.getRootCaCertificate()
+                val pem = container.caCertificateManager.getRootCaPemString()
+                val result = RootCaInstaller.install(getApplication(), cert, pem)
+                _rootInstallResult.value = result
+                if (result.success) {
+                    _caCertInstalled.value = container.caCertificateManager.isUserCaInstalled()
+                }
+            } catch (e: Exception) {
+                _rootInstallResult.value = RootCaInstaller.InstallResult(
+                    success = false,
+                    message = "Root install error: ${e.message ?: "unknown error"}"
+                )
+            } finally {
+                _rootInstallInProgress.value = false
+            }
         }
     }
 

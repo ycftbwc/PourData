@@ -96,6 +96,12 @@ Mode 1 works out of the box with no certificate setup. To enable **Mode 2 (Deep 
 
 > **Note for Android 7+ (API 24+):** By default, Android apps targeting API 24+ only trust system-preinstalled CAs and ignore user-installed CA certificates unless explicitly opted in via their Network Security Configuration. For apps that reject the user-installed CA or enforce certificate pinning, PourData's **Automatic TLS Cert-Pinning Bypass** will detect the handshake failure and seamlessly fall back to direct passthrough.
 
+### Root auto-install (Magisk/KernelSU/APatch)
+On rooted devices with plain `su` granted to PourData (via **Magisk**, **KernelSU**, or **APatch**—no Magisk module required), open **Diagnostics & Backup** and tap **Install automatically (root)** in the Root CA card:
+* PourData computes the OpenSSL `subject_hash_old` filename (`<hash>.0`) and overlays the system trust store (`/system/etc/security/cacerts`, plus `/apex/com.android.conscrypt/cacerts` bind-mounts on Android 14+) using `tmpfs`.
+* **Not persistent across reboots:** Because this uses a `tmpfs`/bind-mount overlay rather than modifying `/system` or installing a root module, the system CA is cleared on reboot. Simply tap **Install automatically (root)** again after booting to re-apply it.
+* Requires granting superuser (`su`) permission to PourData; on non-rooted devices, use the standard **Save CA Certificate (.crt)** + **Install Certificate (Settings)** flow above.
+
 ---
 
 ## 6. Verification Checklist

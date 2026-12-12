@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -21,6 +22,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -32,6 +34,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,6 +66,14 @@ fun DiagnosticsBackupScreen(
     val caCertInstalled by viewModel.caCertInstalled.collectAsState()
     val caFingerprint by viewModel.caFingerprint.collectAsState()
     val caExportFeedback by viewModel.caExportFeedback.collectAsState()
+    val rootAvailable by viewModel.rootAvailable.collectAsState()
+    val rootCheckInProgress by viewModel.rootCheckInProgress.collectAsState()
+    val rootInstallInProgress by viewModel.rootInstallInProgress.collectAsState()
+    val rootInstallResult by viewModel.rootInstallResult.collectAsState()
+
+    LaunchedEffect(Unit) {
+        viewModel.checkRootAvailability()
+    }
     val vpnStatus by viewModel.vpnStatus.collectAsState()
     val settings by viewModel.settings.collectAsState()
     val detectedPrivateDns by viewModel.privateDnsStatus.collectAsState()
@@ -209,6 +220,90 @@ fun DiagnosticsBackupScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Re-check Status")
+                }
+
+                HorizontalDivider()
+
+                if (isCompactOrHighScale) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { viewModel.installCaWithRoot() },
+                            enabled = rootAvailable == true && !rootInstallInProgress && !rootCheckInProgress,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            if (rootInstallInProgress) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Installing...")
+                            } else {
+                                Text("Install automatically (root)")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.checkRootAvailability(force = true) },
+                            enabled = !rootCheckInProgress && !rootInstallInProgress,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (rootCheckInProgress) "Checking..." else "Check root")
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { viewModel.installCaWithRoot() },
+                            enabled = rootAvailable == true && !rootInstallInProgress && !rootCheckInProgress,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (rootInstallInProgress) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Installing...", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            } else {
+                                Text("Install automatically (root)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.checkRootAvailability(force = true) },
+                            enabled = !rootCheckInProgress && !rootInstallInProgress
+                        ) {
+                            Text(if (rootCheckInProgress) "Checking..." else "Check root")
+                        }
+                    }
+                }
+
+                Text(
+                    text = when {
+                        rootCheckInProgress || rootAvailable == null -> "Checking root access..."
+                        rootAvailable == true -> "Installs into the system trust store via tmpfs/bind-mount (Magisk/KernelSU/APatch). Re-apply after reboot."
+                        else -> "Requires root access (Magisk, KernelSU, or APatch). Without root, use Save CA Certificate + Install Certificate (Settings) above."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (rootInstallResult != null) {
+                    Text(
+                        text = rootInstallResult!!.message,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (rootInstallResult!!.success) {
+                            Color(0xFF2E7D32)
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
         }

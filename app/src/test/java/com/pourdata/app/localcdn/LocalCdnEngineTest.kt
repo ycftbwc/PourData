@@ -26,7 +26,7 @@ class LocalCdnEngineTest {
             "localcdn/react-18.3.1.production.min.js" to "/* react */".toByteArray(StandardCharsets.UTF_8),
             "localcdn/fontawesome-6.5.2.min.css" to "/* fontawesome */".toByteArray(StandardCharsets.UTF_8)
         )
-        engine = LocalCdnEngine { path -> assets[path] }
+        engine = LocalCdnEngine(assetProvider = { path -> assets[path] })
     }
 
     @Test

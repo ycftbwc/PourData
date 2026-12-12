@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PourData</string>
+    <string name="tile_label">PourData VPN</string>
+    <string name="notification_channel_name">PourData VPN Service</string>
+</resources>

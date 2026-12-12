@@ -1,0 +1,26 @@
+# Gradle
+.gradle/
+build/
+app/build/
+
+# Local configuration
+local.properties
+
+# IntelliJ / Android Studio
+*.iml
+.idea/
+.cxx/
+captures/
+
+# Logs and orchestration
+.logs/
+ORCH_PROMPT.md
+
+# Android binaries & signing keys
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# macOS
+.DS_Store

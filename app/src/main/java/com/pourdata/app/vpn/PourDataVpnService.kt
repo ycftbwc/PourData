@@ -345,7 +345,7 @@ class PourDataVpnService : VpnService() {
                         container.certPinningBypassManager.shouldBypassTls(appPackage, null)
                     if (!isMitmBypass) {
                         IpPacketParser.buildIcmpUnreachablePacket(packetInfo, buffer, length)?.let { icmp ->
-                            writeTunPacket(icmp, icmp.size)
+                            writeTunPacket(output, icmp)
                         }
                         continue
                     }

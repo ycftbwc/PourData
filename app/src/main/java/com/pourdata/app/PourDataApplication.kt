@@ -99,7 +99,8 @@ class PourDataContainer(context: Context) {
             settingsRepository = settingsRepository,
             statsRepository = statsRepository,
             protectSocket = protectSocket,
-            resolveAlternateIps = resolveAlternateIps
+            resolveAlternateIps = resolveAlternateIps,
+            upstreamSslSocketFactoryProvider = { caCertificateManager.getUpstreamSslSocketFactory() }
         )
     }
 
@@ -127,6 +128,10 @@ class PourDataContainer(context: Context) {
 
             runCatching {
                 UrlTrackingParamStripper.loadFromAssets(appContext.assets)
+            }
+
+            runCatching {
+                caCertificateManager.snapshotSystemRootsIfMissing()
             }
         }
     }

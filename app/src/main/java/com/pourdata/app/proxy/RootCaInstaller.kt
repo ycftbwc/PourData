@@ -85,13 +85,15 @@ object RootCaInstaller {
         val filename = subjectHashOldFilename(cert)
         val cacheFile = File(context.cacheDir, "pourdata-ca-root-install.pem")
         val derCacheFile = File(context.cacheDir, "pourdata-ca-root-install.der")
+        val backupDir = File(context.filesDir, "system_cacerts_backup").apply { mkdirs() }
         try {
             cacheFile.writeText(pemContent, Charsets.US_ASCII)
             derCacheFile.writeBytes(cert.encoded)
             val script = buildInstallScript(
                 certSourcePath = cacheFile.absolutePath,
                 filename = filename,
-                derSourcePath = derCacheFile.absolutePath
+                derSourcePath = derCacheFile.absolutePath,
+                backupDirPath = backupDir.absolutePath
             )
 
             val installRes = runRootShell(script, INSTALL_TIMEOUT_SECONDS)
@@ -156,6 +158,7 @@ object RootCaInstaller {
               _ctx=""
               for _tok in ${'$'}_line; do
                 case "${'$'}_tok" in
+                  u:object_r:tmpfs:*|u:object_r:unlabeled:*) ;;
                   u:object_r:*) _ctx="${'$'}_tok"; break ;;
                 esac
               done
@@ -179,10 +182,12 @@ object RootCaInstaller {
     internal fun buildInstallScript(
         certSourcePath: String,
         filename: String,
-        derSourcePath: String? = null
+        derSourcePath: String? = null,
+        backupDirPath: String? = null
     ): String {
         val escapedCachePath = certSourcePath.replace("'", "'\\''")
         val escapedDerPath = (derSourcePath ?: "").replace("'", "'\\''")
+        val escapedBackupDir = (backupDirPath ?: "").replace("'", "'\\''")
         val hashBase = filename.removeSuffix(".0")
         val probeSnippet = buildProbeContextSnippet().prependIndent("            ")
         return """
@@ -190,6 +195,7 @@ object RootCaInstaller {
             export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
             CERT_SRC='$escapedCachePath'
             DER_SRC='$escapedDerPath'
+            BACKUP_DIR='$escapedBackupDir'
             CERT_TMP='/data/local/tmp/pourdata-ca.pem'
             DER_TMP='/data/local/tmp/pourdata-ca.der'
             HASH_NAME='$filename'
@@ -252,6 +258,32 @@ ${probeSnippet}
               exit 1
             fi
 
+            if [ -n "${'$'}BACKUP_DIR" ]; then
+              mkdir -p -m 755 "${'$'}BACKUP_DIR"
+              for _bf in "${'$'}STAGE"/*.0; do
+                [ -f "${'$'}_bf" ] || continue
+                _bname="${'$'}(basename "${'$'}_bf")"
+                [ "${'$'}_bname" = "${'$'}HASH_NAME" ] && continue
+                cp -f "${'$'}_bf" "${'$'}BACKUP_DIR/${'$'}_bname" 2>/dev/null || true
+              done
+              chmod 755 "${'$'}BACKUP_DIR" 2>/dev/null || true
+              chmod 644 "${'$'}BACKUP_DIR"/* 2>/dev/null || true
+              _app_owner="${'$'}(stat -c '%u:%g' "${'$'}(dirname "${'$'}BACKUP_DIR")" 2>/dev/null || true)"
+              if [ -n "${'$'}_app_owner" ]; then
+                chown -R "${'$'}_app_owner" "${'$'}BACKUP_DIR" 2>/dev/null || true
+              fi
+              _app_ctx=""
+              for _tok in ${'$'}(ls -Zd "${'$'}(dirname "${'$'}BACKUP_DIR")" 2>/dev/null || true); do
+                case "${'$'}_tok" in
+                  u:object_r:*) _app_ctx="${'$'}_tok"; break ;;
+                esac
+              done
+              restorecon -R "${'$'}BACKUP_DIR" 2>/dev/null || true
+              if [ -n "${'$'}_app_ctx" ]; then
+                chcon -R "${'$'}_app_ctx" "${'$'}BACKUP_DIR" 2>/dev/null || true
+              fi
+            fi
+
             copy_store() {
               _src="${'$'}1"
               _dst="${'$'}2"
@@ -290,7 +322,7 @@ ${probeSnippet}
               fi
             fi
             if ! grep -Fq " ${'$'}SYS_DIR tmpfs " /proc/self/mounts 2>/dev/null; then
-              mount -t tmpfs tmpfs "${'$'}SYS_DIR"
+              mount -t tmpfs -o "mode=755,context=${'$'}SYS_CTX" tmpfs "${'$'}SYS_DIR" 2>/dev/null || mount -t tmpfs -o mode=755 tmpfs "${'$'}SYS_DIR"
             fi
             if ! has_valid_store "${'$'}SYS_DIR" "${'$'}SYS_CTX"; then
               if ! copy_store "${'$'}STAGE" "${'$'}SYS_DIR" "${'$'}SYS_CTX"; then
@@ -314,7 +346,7 @@ ${probeSnippet}
                 fi
               fi
               if ! grep -Fq " ${'$'}APEX_DIR " /proc/self/mountinfo 2>/dev/null; then
-                mount -t tmpfs tmpfs "${'$'}APEX_DIR"
+                mount -t tmpfs -o "mode=755,context=${'$'}APEX_CTX" tmpfs "${'$'}APEX_DIR" 2>/dev/null || mount -t tmpfs -o mode=755 tmpfs "${'$'}APEX_DIR"
                 if ! copy_store "${'$'}STAGE" "${'$'}APEX_DIR" "${'$'}APEX_CTX"; then
                   umount -l "${'$'}APEX_DIR" 2>/dev/null || true
                   echo "Failed copying certs to ${'$'}APEX_DIR"
@@ -385,7 +417,7 @@ ${probeSnippet}
                       if (cd '${'$'}BIND_DIR' && [ -f '${'$'}HASH_NAME' ] && mount --bind . '${'$'}APEX_DIR') 2>/dev/null; then
                         exit 0
                       fi
-                      mount -t tmpfs tmpfs '${'$'}APEX_DIR' || exit 1
+                      mount -t tmpfs -o 'mode=755,context=${'$'}APEX_CTX' tmpfs '${'$'}APEX_DIR' 2>/dev/null || mount -t tmpfs -o mode=755 tmpfs '${'$'}APEX_DIR' || exit 1
                       if cp -a --preserve=motc '${'$'}STAGE'/. '${'$'}APEX_DIR'/ 2>/dev/null || (cp -f '${'$'}STAGE'/* '${'$'}APEX_DIR'/ && chown 0:0 '${'$'}APEX_DIR' '${'$'}APEX_DIR'/* && chmod 755 '${'$'}APEX_DIR' && chmod 644 '${'$'}APEX_DIR'/*); then
                         chcon -R '${'$'}APEX_CTX' '${'$'}APEX_DIR' 2>/dev/null || true
                         exit 0

@@ -665,4 +665,124 @@ class HttpTrafficOptimizerTest {
         assertEquals("example.com", HttpTrafficOptimizer.parseHostFromHeader("example.com:8443"))
         assertEquals("example.com", HttpTrafficOptimizer.parseHostFromHeader("example.com"))
     }
+    @Test
+    fun `chunked GET response is cached and updates LocalResponseCache sizeBytesFlow`() {
+        val cacheDir = Files.createTempDirectory("pourdata_cache_chunked_test").toFile()
+        tempDirs.add(cacheDir)
+        val responseCache = LocalResponseCache(cacheDir)
+        assertEquals(0L, responseCache.sizeBytesFlow.value)
+        val statsSink = FakeTrafficStatsSink()
+        val optimizer = HttpTrafficOptimizer(
+            cloudflareBypassDetector = CloudflareBypassDetector(),
+            certPinningBypassManager = CertPinningBypassManager(),
+            localCdnEngine = LocalCdnEngine(AssetProvider { null }),
+            webFontFilter = WebFontFilter(),
+            responseCache = responseCache,
+            settingsProvider = { AppSettings(localResponseCacheEnabled = true) },
+            statsSink = statsSink,
+            protectSocket = { true }
+        )
+
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = thread(start = true) {
+            server.accept().use { s ->
+                val inp = s.getInputStream()
+                val reqBuf = ByteArrayOutputStream()
+                while (true) {
+                    val b = inp.read()
+                    if (b == -1) break
+                    reqBuf.write(b)
+                    if (reqBuf.toString(StandardCharsets.ISO_8859_1.name()).endsWith("\r\n\r\n")) break
+                }
+                s.getOutputStream().write(
+                    ("HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: text/css; charset=utf-8\r\n" +
+                        "Transfer-Encoding: chunked\r\n" +
+                        "Cache-Control: public, max-age=3600\r\n" +
+                        "Connection: close\r\n\r\n" +
+                        "c\r\nbody{a:1}\n!\r\n" +
+                        "0\r\n\r\n").toByteArray(StandardCharsets.ISO_8859_1)
+                )
+                s.getOutputStream().flush()
+            }
+        }
+
+        val req = ("GET /style.css HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .toByteArray(StandardCharsets.ISO_8859_1)
+        val out1 = ByteArrayOutputStream()
+        optimizer.handleHttpSession(ByteArrayInputStream(req), out1, "127.0.0.1", port, false, "com.example.test")
+        serverThread.join(2_000)
+        server.close()
+
+        assertTrue(responseCache.sizeBytesFlow.value > 0L)
+        assertTrue(String(out1.toByteArray(), StandardCharsets.ISO_8859_1).contains("body{a:1}"))
+
+        val out2 = ByteArrayOutputStream()
+        optimizer.handleHttpSession(ByteArrayInputStream(req), out2, "127.0.0.1", 1, false, "com.example.test")
+        val resp2 = String(out2.toByteArray(), StandardCharsets.ISO_8859_1)
+        assertTrue(resp2.contains("X-PourData-Cache: HIT"))
+        assertTrue(resp2.contains("body{a:1}"))
+    }
+
+    @Test
+    fun `chunked POST request replaces Transfer-Encoding with Content-Length upstream`() {
+        val (optimizer, _) = createOptimizer()
+        val captured = ByteArrayOutputStream()
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = thread(start = true) {
+            server.accept().use { s ->
+                val inp = s.getInputStream()
+                val buf = ByteArray(4096)
+                val headersAndBody = ByteArrayOutputStream()
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n <= 0) break
+                    headersAndBody.write(buf, 0, n)
+                    if (headersAndBody.toString(StandardCharsets.ISO_8859_1.name()).contains("hello=1")) break
+                }
+                captured.write(headersAndBody.toByteArray())
+                s.getOutputStream().write(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+                        .toByteArray(StandardCharsets.ISO_8859_1)
+                )
+                s.getOutputStream().flush()
+            }
+        }
+
+        val req = ("POST /submit HTTP/1.1\r\n" +
+            "Host: example.com\r\n" +
+            "Transfer-Encoding: chunked\r\n" +
+            "Connection: close\r\n\r\n" +
+            "7\r\nhello=1\r\n0\r\n\r\n").toByteArray(StandardCharsets.ISO_8859_1)
+        val out = ByteArrayOutputStream()
+        optimizer.handleHttpSession(ByteArrayInputStream(req), out, "127.0.0.1", port, false, "com.example.test")
+        serverThread.join(2_000)
+        server.close()
+
+        val upstreamRaw = String(captured.toByteArray(), StandardCharsets.ISO_8859_1)
+        assertFalse(upstreamRaw.contains("Transfer-Encoding", ignoreCase = true))
+        assertTrue(upstreamRaw.contains("Content-Length: 7"))
+        assertTrue(upstreamRaw.endsWith("hello=1"))
+    }
+
+    @Test
+    fun `stripCdnIntegrityAttributes strips boolean crossorigin and diagnostic 502 has X-PourData-Error`() {
+        val (optimizer, _) = createOptimizer()
+        val html = """<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js" crossorigin integrity="sha384-abc"></script>"""
+        val stripped = optimizer.stripCdnIntegrityAttributes(html, setOf("cdnjs.cloudflare.com"))
+        assertFalse(stripped.contains("crossorigin"))
+        assertFalse(stripped.contains("integrity"))
+
+        val (failOpt, _) = createOptimizer()
+        val out = ByteArrayOutputStream()
+        val req = "GET / HTTP/1.1\r\nHost: unreachable.invalid\r\nConnection: close\r\n\r\n"
+            .toByteArray(StandardCharsets.ISO_8859_1)
+        failOpt.handleHttpSession(ByteArrayInputStream(req), out, "127.0.0.2", 1, false, "com.example.test")
+        val resp = String(out.toByteArray(), StandardCharsets.UTF_8)
+        assertTrue(resp.startsWith("HTTP/1.1 502 Bad Gateway"))
+        assertTrue(resp.contains("X-PourData-Error:"))
+        assertTrue(resp.contains("PourData 502 Bad Gateway"))
+    }
 }

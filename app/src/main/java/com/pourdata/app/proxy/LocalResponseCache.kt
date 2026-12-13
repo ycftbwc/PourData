@@ -5,6 +5,9 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.security.MessageDigest
 
 data class CachedHttpResponse(
@@ -25,10 +28,13 @@ class LocalResponseCache(
         }
     }
     private var currentDiskBytes: Long = 0L
+    private val _sizeBytesFlow = MutableStateFlow(0L)
+    val sizeBytesFlow: StateFlow<Long> = _sizeBytesFlow.asStateFlow()
 
     init {
         cacheDir.mkdirs()
         currentDiskBytes = cacheDir.listFiles()?.sumOf { it.length() } ?: 0L
+        _sizeBytesFlow.value = currentDiskBytes
     }
 
     fun get(urlKey: String): CachedHttpResponse? {
@@ -100,6 +106,7 @@ class LocalResponseCache(
             memoryCache.clear()
             cacheDir.listFiles()?.forEach { it.delete() }
             currentDiskBytes = 0L
+            _sizeBytesFlow.value = 0L
         }
     }
 
@@ -133,6 +140,7 @@ class LocalResponseCache(
             val len = f.length()
             if (f.delete()) {
                 currentDiskBytes = maxOf(0L, currentDiskBytes - len)
+                _sizeBytesFlow.value = currentDiskBytes
             }
         }
     }
@@ -156,6 +164,7 @@ class LocalResponseCache(
         val bytes = baos.toByteArray()
         file.writeBytes(bytes)
         currentDiskBytes = maxOf(0L, currentDiskBytes - oldLen) + bytes.size.toLong()
+        _sizeBytesFlow.value = currentDiskBytes
     }
 
     private fun readFromDisk(file: File): CachedHttpResponse? {
@@ -192,6 +201,7 @@ class LocalResponseCache(
                 currentDiskBytes = maxOf(0L, currentDiskBytes - len)
             }
         }
+        _sizeBytesFlow.value = currentDiskBytes
     }
 
     companion object {

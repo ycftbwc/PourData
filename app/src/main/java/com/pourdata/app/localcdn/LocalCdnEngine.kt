@@ -222,6 +222,9 @@ class LocalCdnEngine(
                 }
             }
         }
+        if (normalizedHost == "use.fontawesome.com") {
+            matchFontAwesomeWebfont(path, data)?.let { return it }
+        }
         val patternMap = bestPatternMap ?: return null
 
         if (hasQuery && bestBasePath.isNotEmpty()) {
@@ -296,6 +299,31 @@ class LocalCdnEngine(
             contentType = contentTypeForPath(resolved),
             estimatedBytesSaved = DEFAULT_ESTIMATED_BYTES_SAVED
         )
+    }
+
+    private fun matchFontAwesomeWebfont(path: String, data: MappingsData): LocalCdnMatch? {
+        val cleanPath = path.substringBefore('?').substringBefore('#')
+        val wfIdx = cleanPath.indexOf("/webfonts/", ignoreCase = true)
+        if (wfIdx < 0) return null
+        val fileName = cleanPath.substring(wfIdx + "/webfonts/".length)
+        if (fileName.isEmpty() || fileName.contains('/') || fileName.contains("..")) return null
+        val verMatch = VERSION_RE.find(cleanPath)
+        val requestedVer = verMatch?.value ?: ""
+        val targetVer = if (allowVersionFallback() || requestedVer == "latest") {
+            bestVersion("font-awesome", requestedVer, data.versions)
+        } else {
+            requestedVer
+        }
+        val candidate = "font-awesome/$targetVer/webfonts/$fileName"
+        if (candidate in data.files) {
+            return LocalCdnMatch(
+                libraryName = "font-awesome",
+                assetPath = "localcdn/resources/$candidate",
+                contentType = contentTypeForPath(candidate),
+                estimatedBytesSaved = DEFAULT_ESTIMATED_BYTES_SAVED
+            )
+        }
+        return null
     }
 
     private fun resolveLocalFile(relPath: String, files: Set<String>): String? {

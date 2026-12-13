@@ -24,6 +24,7 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
+import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
@@ -102,7 +103,8 @@ class HttpTrafficOptimizer(
     private val settingsProvider: () -> AppSettings,
     private val statsSink: TrafficStatsSink,
     private val protectSocket: (Socket) -> Boolean,
-    private val resolveAlternateIps: (String) -> List<InetAddress> = { emptyList() }
+    private val resolveAlternateIps: (String) -> List<InetAddress> = { emptyList() },
+    private val upstreamSslSocketFactoryProvider: () -> SSLSocketFactory = { SSLSocketFactory.getDefault() as SSLSocketFactory }
 ) {
 
     constructor(
@@ -114,7 +116,8 @@ class HttpTrafficOptimizer(
         settingsRepository: SettingsRepository,
         statsRepository: StatsRepository,
         protectSocket: (Socket) -> Boolean,
-        resolveAlternateIps: (String) -> List<InetAddress> = { emptyList() }
+        resolveAlternateIps: (String) -> List<InetAddress> = { emptyList() },
+        upstreamSslSocketFactoryProvider: () -> SSLSocketFactory = { SSLSocketFactory.getDefault() as SSLSocketFactory }
     ) : this(
         cloudflareBypassDetector = cloudflareBypassDetector,
         certPinningBypassManager = certPinningBypassManager,
@@ -124,7 +127,8 @@ class HttpTrafficOptimizer(
         settingsProvider = { settingsRepository.settings.value },
         statsSink = statsRepository.asTrafficStatsSink(),
         protectSocket = protectSocket,
-        resolveAlternateIps = resolveAlternateIps
+        resolveAlternateIps = resolveAlternateIps,
+        upstreamSslSocketFactoryProvider = upstreamSslSocketFactoryProvider
     )
 
     private val headerOptimizer = HeaderOptimizer()
@@ -142,7 +146,7 @@ class HttpTrafficOptimizer(
         var requestsProcessed = 0
         while (true) {
             val readResult = try {
-                readHttpRequest(clientIn)
+                readHttpRequest(clientIn, clientOut)
             } catch (e: Exception) {
                 if (e !is EOFException && requestsProcessed == 0) {
                     statsSink.recordEvent(
@@ -392,6 +396,13 @@ class HttpTrafficOptimizer(
             if (settings.dropQuicInDeepMode) {
                 removeHeaderCI(outboundHeaders, "Alt-Used")
             }
+            removeHeaderCI(outboundHeaders, "Proxy-Connection")
+            removeHeaderCI(outboundHeaders, "Keep-Alive")
+            removeHeaderCI(outboundHeaders, "Expect")
+            if (request.wasChunked || request.body.isNotEmpty() || getHeaderCI(request.headers, "Transfer-Encoding") != null) {
+                removeHeaderCI(outboundHeaders, "Transfer-Encoding")
+                setHeaderCI(outboundHeaders, "Content-Length", request.body.size.toString())
+            }
 
             // 7. Forward upstream (with Happy Eyeballs / alternate IP fallback)
             val primaryIp = upstreamIp.ifBlank { targetHost }
@@ -414,7 +425,7 @@ class HttpTrafficOptimizer(
                         lastConnectError = IOException("protectSocket failed for $candidateIp:$targetPort")
                         continue
                     }
-                    val timeout = if (idx == 0) FIRST_CONNECT_TIMEOUT_MS else CONNECT_TIMEOUT_MS
+                    val timeout = if (idx == 0 && candidateIps.size > 1) FIRST_CONNECT_TIMEOUT_MS else CONNECT_TIMEOUT_MS
                     candidateSock.connect(InetSocketAddress(candidateIp, targetPort), timeout)
                     upstreamSocket = candidateSock
                     break
@@ -428,10 +439,13 @@ class HttpTrafficOptimizer(
                 connectedSocket.soTimeout = READ_TIMEOUT_MS
 
                 val finalSocket: Socket = if (isTls) {
-                    val sslSocket = (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                    val sslSocket = upstreamSslSocketFactoryProvider()
                         .createSocket(connectedSocket, hostHeader, targetPort, true) as SSLSocket
                     val params = sslSocket.sslParameters
                     params.endpointIdentificationAlgorithm = "HTTPS"
+                    if (!CaCertificateManager.isIpLiteral(hostHeader)) {
+                        params.serverNames = listOf(SNIHostName(hostHeader))
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         params.applicationProtocols = arrayOf("http/1.1")
                     }
@@ -558,14 +572,20 @@ class HttpTrafficOptimizer(
                         responseHead.statusCode == 200 &&
                         contentType != null &&
                         isRecompressibleImage(contentType)
+                    val responseHasSetCookie = responseHead.headers.keys.any { it.equals("Set-Cookie", ignoreCase = true) }
+                    val responseCacheControl = getHeaderCI(responseHead.headers, "Cache-Control")?.lowercase().orEmpty()
+                    val responseNoCache = responseCacheControl.contains("no-store") ||
+                        responseCacheControl.contains("private") ||
+                        responseCacheControl.contains("max-age=0")
                     val canCache = settings.localResponseCacheEnabled &&
                         !isCloudflareRequestBypass &&
                         !isStreaming &&
                         !isSse &&
+                        !responseHasSetCookie &&
+                        !responseNoCache &&
                         request.method.equals("GET", ignoreCase = true) &&
                         responseHead.statusCode == 200 &&
-                        contentLength != null &&
-                        contentLength in 1L..MAX_BUFFER_BODY_BYTES.toLong()
+                        (contentLength == null || contentLength in 1L..MAX_BUFFER_BODY_BYTES.toLong())
 
                     val shouldBuffer = !isStreaming &&
                         !isSse &&
@@ -721,23 +741,31 @@ class HttpTrafficOptimizer(
             } catch (e: Exception) {
                 try { upstreamSocket?.close() } catch (_: Exception) {}
                 shouldCloseAfterResponse = true
+                val lastFailureSummary = "${e.javaClass.simpleName}: ${e.message?.take(120) ?: "error"}"
                 statsSink.recordEvent(
                     appPackage = appPackage,
                     host = hostHeader,
                     path = path,
                     action = "PROXY_ERROR",
-                    reason = "${e.javaClass.simpleName}: ${e.message?.take(120) ?: "error"}",
+                    reason = lastFailureSummary,
                     requestsDelta = 1L
                 )
-            }
-            if (!responseWritten && shouldCloseAfterResponse) {
-                runCatching {
-                    writeHttpResponse(
-                        clientOut,
-                        "HTTP/1.1 502 Bad Gateway",
-                        linkedMapOf("Content-Length" to "0", "Connection" to "close"),
-                        ByteArray(0)
-                    )
+                if (!responseWritten) {
+                    runCatching {
+                        val errBody = "PourData 502 Bad Gateway ($hostHeader): $lastFailureSummary"
+                            .toByteArray(StandardCharsets.UTF_8)
+                        writeHttpResponse(
+                            clientOut,
+                            "HTTP/1.1 502 Bad Gateway",
+                            linkedMapOf(
+                                "Content-Type" to "text/plain; charset=utf-8",
+                                "Content-Length" to errBody.size.toString(),
+                                "X-PourData-Error" to lastFailureSummary,
+                                "Connection" to "close"
+                            ),
+                            errBody
+                        )
+                    }
                 }
             }
             if (shouldCloseAfterResponse) break
@@ -772,7 +800,8 @@ class HttpTrafficOptimizer(
         val path: String,
         val httpVersion: String,
         val headers: Map<String, String>,
-        val body: ByteArray
+        val body: ByteArray,
+        val wasChunked: Boolean = false
     )
 
     private data class HttpResponseHead(
@@ -896,14 +925,14 @@ class HttpTrafficOptimizer(
         data class Success(val headerBlock: String) : HeaderBlockResult()
     }
 
-    private fun readHttpRequest(input: InputStream): HttpRequestReadResult {
+    private fun readHttpRequest(input: InputStream, clientOut: OutputStream? = null): HttpRequestReadResult {
         val headerBlock = when (val res = readHeaderBlockResult(input, allowLeadingEmptyLines = true)) {
             is HeaderBlockResult.Eof -> return HttpRequestReadResult.Eof
             is HeaderBlockResult.TooLarge -> return HttpRequestReadResult.TooLarge
             is HeaderBlockResult.Malformed -> return HttpRequestReadResult.Malformed
             is HeaderBlockResult.Success -> res.headerBlock
         }
-        val lines = headerBlock.split("\r\n")
+        val lines = headerBlock.split(Regex("\r?\n"))
         if (lines.isEmpty()) return HttpRequestReadResult.Malformed
         val parts = lines[0].split(' ', limit = 3)
         if (parts.size < 3 || parts[0].isBlank() || parts[1].isBlank() || !parts[2].startsWith("HTTP/")) {
@@ -925,17 +954,27 @@ class HttpTrafficOptimizer(
             .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
             ?.value?.toIntOrNull() ?: 0
 
+        if (clientOut != null &&
+            (isChunked || contentLength > 0) &&
+            getHeaderCI(headers, "Expect")?.contains("100-continue", ignoreCase = true) == true
+        ) {
+            runCatching {
+                clientOut.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                clientOut.flush()
+            }
+        }
+
         val body = when {
             isChunked -> readChunkedBody(input)
             contentLength > 0 -> readFixedBytes(input, contentLength)
             else -> ByteArray(0)
         }
-        return HttpRequestReadResult.Success(HttpRequest(parts[0], parts[1], parts[2], headers, body))
+        return HttpRequestReadResult.Success(HttpRequest(parts[0], parts[1], parts[2], headers, body, wasChunked = isChunked))
     }
 
     private fun readHttpResponseHead(input: InputStream): HttpResponseHead? {
         val headerBlock = readHeaderBlock(input) ?: return null
-        val lines = headerBlock.split("\r\n")
+        val lines = headerBlock.split(Regex("\r?\n"))
         if (lines.isEmpty()) return null
         val statusLine = lines[0]
         val statusCode = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 200
@@ -1117,7 +1156,10 @@ class HttpTrafficOptimizer(
 
     internal fun stripCdnIntegrityAttributes(html: String, cdnHosts: Set<String>): String {
         val tagRegex = Regex("<(?:script|link)\\b[^>]*>", RegexOption.IGNORE_CASE)
-        val attrRegex = Regex("\\s+(?:integrity|crossorigin)\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+)", RegexOption.IGNORE_CASE)
+        val attrRegex = Regex(
+            "\\s+(?:integrity|crossorigin)(?:\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+))?(?=[\\s/>])",
+            RegexOption.IGNORE_CASE
+        )
         return tagRegex.replace(html) { match ->
             val tag = match.value
             val referencesCdn = cdnHosts.any { host -> tag.contains(host, ignoreCase = true) }
@@ -1159,7 +1201,9 @@ class HttpTrafficOptimizer(
                 }
             }
             baos.write(b)
-            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
+            if ((prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) ||
+                (prev1 == '\n'.code && b == '\n'.code)
+            ) {
                 break
             }
             prev3 = prev2
@@ -1241,8 +1285,8 @@ class HttpTrafficOptimizer(
     }
 
     companion object {
-        private const val FIRST_CONNECT_TIMEOUT_MS = 5_000
-        private const val CONNECT_TIMEOUT_MS = 10_000
+        private const val FIRST_CONNECT_TIMEOUT_MS = 2_000
+        private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 20_000
         private const val MAX_HEADER_BYTES = 256 * 1024
         private const val MIN_IMAGE_RECOMPRESS_BYTES = 24 * 1024

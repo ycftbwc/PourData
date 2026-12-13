@@ -95,4 +95,22 @@ class RootCaInstallerTest {
         val withoutUserStore = RootCaInstaller.buildVerifyZygoteScript("5d03d168.0", includeUserStore = false)
         assertFalse(withoutUserStore.contains("/data/misc/user/0/cacerts-added/"))
     }
+    @Test
+    fun buildProbeContextSnippet_ignoresBrokenTmpfsAndUnlabeledContexts() {
+        val snippet = RootCaInstaller.buildProbeContextSnippet()
+        assertTrue(snippet.contains("u:object_r:tmpfs:*|u:object_r:unlabeled:*"))
+    }
+
+    @Test
+    fun buildInstallScript_supportsBackupDirAndContextMount() {
+        val script = RootCaInstaller.buildInstallScript(
+            certSourcePath = "/tmp/ca.pem",
+            filename = "5d03d168.0",
+            derSourcePath = "/tmp/ca.der",
+            backupDirPath = "/data/user/0/com.pourdata.app/files/system_cacerts_backup"
+        )
+        assertTrue(script.contains("BACKUP_DIR='/data/user/0/com.pourdata.app/files/system_cacerts_backup'"))
+        assertTrue(script.contains("restorecon -R \"\$BACKUP_DIR\""))
+        assertTrue(script.contains("mode=755,context="))
+    }
 }

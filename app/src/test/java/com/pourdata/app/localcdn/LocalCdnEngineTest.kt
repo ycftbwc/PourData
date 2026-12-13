@@ -196,4 +196,13 @@ class LocalCdnEngineTest {
             assertTrue(response.body.isNotEmpty())
         }
     }
+    @Test
+    fun `use_fontawesome_com webfonts match bundled font-awesome woff2 assets`() {
+        val fallbackEngine = LocalCdnEngine(fileAssetProvider(), allowVersionFallback = { true })
+        val response = fallbackEngine.serve("use.fontawesome.com", "/releases/v5.7.2/webfonts/fa-solid-900.woff2")
+        assertNotNull(response)
+        assertEquals(200, response!!.statusCode)
+        assertEquals("font/woff2", response.contentType)
+        assertTrue(response.body.isNotEmpty())
+    }
 }

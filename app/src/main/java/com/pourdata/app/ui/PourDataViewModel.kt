@@ -89,8 +89,7 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
     private val _caFingerprint = MutableStateFlow("")
     val caFingerprint: StateFlow<String> = _caFingerprint.asStateFlow()
 
-    private val _cacheSizeBytes = MutableStateFlow(0L)
-    val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
+    val cacheSizeBytes: StateFlow<Long> = container.localResponseCache.sizeBytesFlow
 
     private val _blocklistDomainCount = MutableStateFlow(0)
     val blocklistDomainCount: StateFlow<Int> = _blocklistDomainCount.asStateFlow()
@@ -127,7 +126,6 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
         refreshPrivateDnsStatus()
         refreshInstalledApps()
         viewModelScope.launch(Dispatchers.IO) {
-            _cacheSizeBytes.value = container.localResponseCache.sizeBytes()
             _blocklistDomainCount.value = container.dnsSinkholeEngine.blocklistSize()
             _localCdnMappingCount.value = container.localCdnEngine.mappingCount()
             _localCdnHostCount.value = container.localCdnEngine.supportedHostCount()
@@ -197,7 +195,6 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
     fun clearHttpCache() {
         viewModelScope.launch(Dispatchers.IO) {
             container.localResponseCache.clear()
-            _cacheSizeBytes.value = container.localResponseCache.sizeBytes()
         }
     }
 
@@ -276,6 +273,7 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
                 val result = RootCaInstaller.install(getApplication(), cert, pem)
                 _rootInstallResult.value = result
                 if (result.success) {
+                    container.caCertificateManager.invalidateUpstreamSslCache()
                     container.settingsRepository.update {
                         it.copy(
                             rootCaAutoInstallEnabled = true,

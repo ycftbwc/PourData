@@ -259,6 +259,9 @@ class PourDataVpnService : VpnService() {
                     if (!alreadyInZygote && settings.rootCaAutoInstallEnabled) {
                         val pem = container.caCertificateManager.getRootCaPemString()
                         val res = RootCaInstaller.install(this@PourDataVpnService, cert, pem)
+                        if (res.success) {
+                            container.caCertificateManager.invalidateUpstreamSslCache()
+                        }
                         isSystemCaVerified = res.success
                     }
                 } catch (_: Exception) {
@@ -586,7 +589,10 @@ class PourDataVpnService : VpnService() {
         }
         val cached = resolvedHostIps[trimmed.lowercase()]
         if (!cached.isNullOrEmpty()) {
-            return cached
+            val filtered = cached.filter { ipv6Enabled || it !is Inet6Address }
+            if (filtered.isNotEmpty()) {
+                return filtered
+            }
         }
         return runCatching { InetAddress.getAllByName(trimmed).toList() }
             .getOrDefault(emptyList())

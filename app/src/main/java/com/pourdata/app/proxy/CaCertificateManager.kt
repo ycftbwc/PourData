@@ -30,10 +30,14 @@ import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.Security
+import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Date
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
 class CaCertificateManager(private val context: Context) {
 
@@ -43,6 +47,8 @@ class CaCertificateManager(private val context: Context) {
     )
 
     private val lock = Any()
+    @Volatile
+    private var cachedUpstreamSslSocketFactory: SSLSocketFactory? = null
     private val random = SecureRandom()
 
     private var rootCaCert: X509Certificate? = null
@@ -297,6 +303,101 @@ class CaCertificateManager(private val context: Context) {
         return gen.generateKeyPair()
     }
 
+    fun invalidateUpstreamSslCache() {
+        cachedUpstreamSslSocketFactory = null
+    }
+
+    fun snapshotSystemRootsIfMissing() {
+        val backupDir = File(context.filesDir, SYSTEM_CACERTS_BACKUP_DIR)
+        val existingCount = backupDir.listFiles()?.count { it.isFile && it.length() > 0 } ?: 0
+        if (existingCount >= MIN_TRUSTED_CA_COUNT) return
+
+        val excludeCert = runCatching { getRootCaCertificate() }.getOrNull()
+        val sourceDirs = listOf(
+            File("/apex/com.android.conscrypt/cacerts"),
+            File("/system/etc/security/cacerts")
+        )
+        val validFiles = mutableListOf<File>()
+        val cf = CertificateFactory.getInstance("X.509")
+        for (dir in sourceDirs) {
+            if (!dir.isDirectory || !dir.canRead()) continue
+            val files = dir.listFiles() ?: continue
+            for (file in files) {
+                if (!file.isFile || !file.canRead()) continue
+                val parsed = runCatching {
+                    FileInputStream(file).use { cf.generateCertificate(it) as? X509Certificate }
+                }.getOrNull() ?: continue
+                if (excludeCert != null && parsed.encoded.contentEquals(excludeCert.encoded)) {
+                    continue
+                }
+                validFiles.add(file)
+                if (validFiles.size >= MAX_BACKUP_CERT_FILES) break
+            }
+            if (validFiles.size >= MAX_BACKUP_CERT_FILES) break
+        }
+        if (validFiles.size < MIN_TRUSTED_CA_COUNT) return
+
+        if (!backupDir.exists()) {
+            backupDir.mkdirs()
+        }
+        for (src in validFiles) {
+            runCatching {
+                val dst = File(backupDir, src.name)
+                if (!dst.exists() || dst.length() == 0L) {
+                    src.copyTo(dst, overwrite = true)
+                }
+            }
+        }
+    }
+
+    fun getUpstreamSslSocketFactory(): SSLSocketFactory {
+        cachedUpstreamSslSocketFactory?.let { return it }
+        synchronized(lock) {
+            cachedUpstreamSslSocketFactory?.let { return it }
+            val defaultFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            val defaultCount = runCatching {
+                val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+                tmf.init(null as KeyStore?)
+                tmf.trustManagers
+                    .filterIsInstance<X509TrustManager>()
+                    .sumOf { it.acceptedIssuers.size }
+            }.getOrDefault(0)
+
+            if (defaultCount >= MIN_TRUSTED_CA_COUNT) {
+                cachedUpstreamSslSocketFactory = defaultFactory
+                return defaultFactory
+            }
+
+            val excludeCert = runCatching { getRootCaCertificate() }.getOrNull()
+            val dirs = listOf(
+                File("/apex/com.android.conscrypt/cacerts"),
+                File("/system/etc/security/cacerts"),
+                File("/data/misc/user/0/cacerts-added"),
+                File(context.filesDir, SYSTEM_CACERTS_BACKUP_DIR)
+            )
+            val certs = loadCertsFromDirectories(dirs, excludeCert = excludeCert)
+            if (certs.size < MIN_TRUSTED_CA_COUNT) {
+                return defaultFactory
+            }
+
+            val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                load(null, null)
+                certs.forEachIndexed { idx, cert ->
+                    setCertificateEntry("ca_$idx", cert)
+                }
+            }
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(ks)
+            }
+            val sslContext = SSLContext.getInstance("TLS").apply {
+                init(null, tmf.trustManagers, SecureRandom())
+            }
+            val customFactory = sslContext.socketFactory
+            cachedUpstreamSslSocketFactory = customFactory
+            return customFactory
+        }
+    }
+
     companion object {
         private const val CA_FILENAME = "pourdata_ca.p12"
         private const val EXPORT_FILENAME = "pourdata-ca.crt"
@@ -304,6 +405,37 @@ class CaCertificateManager(private val context: Context) {
         private val CA_PASSWORD = "pourdata_ca_password".toCharArray()
         private val LEAF_PASSWORD = "pourdata_leaf".toCharArray()
         private const val MAX_LEAF_CACHE_SIZE = 128
+        private const val SYSTEM_CACERTS_BACKUP_DIR = "system_cacerts_backup"
+        private const val MIN_TRUSTED_CA_COUNT = 10
+        private const val MAX_BACKUP_CERT_FILES = 500
+
+        internal fun loadCertsFromDirectories(
+            dirs: List<File>,
+            excludeCert: X509Certificate? = null
+        ): List<X509Certificate> {
+            val cf = CertificateFactory.getInstance("X.509")
+            val result = ArrayList<X509Certificate>()
+            val seenEncoded = HashSet<String>()
+            for (dir in dirs) {
+                if (!dir.isDirectory || !dir.canRead()) continue
+                val files = dir.listFiles() ?: continue
+                for (file in files) {
+                    if (!file.isFile || !file.canRead()) continue
+                    val cert = runCatching {
+                        FileInputStream(file).use { cf.generateCertificate(it) as? X509Certificate }
+                    }.getOrNull() ?: continue
+                    val encoded = cert.encoded
+                    if (excludeCert != null && encoded.contentEquals(excludeCert.encoded)) {
+                        continue
+                    }
+                    val key = java.util.Base64.getEncoder().encodeToString(encoded)
+                    if (seenEncoded.add(key)) {
+                        result.add(cert)
+                    }
+                }
+            }
+            return result
+        }
 
         internal fun normalizeSanHost(hostname: String): String {
             return hostname.trim().removePrefix("[").removeSuffix("]").trimEnd('.')

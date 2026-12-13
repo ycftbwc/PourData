@@ -120,7 +120,7 @@ object RootCaInstaller {
                 chcon -R u:object_r:system_file:s0 "${'$'}STAGE" 2>/dev/null || true
 
                 APPLY_NS_CMD='
-                  export PATH=/system/bin:/system/xbin:/sbin:$PATH
+                  export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
                   if ! grep -q " /system/etc/security/cacerts tmpfs " /proc/self/mounts 2>/dev/null; then
                     mount -t tmpfs tmpfs /system/etc/security/cacerts
                   fi

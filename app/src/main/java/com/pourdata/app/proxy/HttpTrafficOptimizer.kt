@@ -87,7 +87,7 @@ class HttpTrafficOptimizer(
                 requestsDelta: Long,
                 headersDelta: Long
             ) {
-                statsSink.recordEvent(
+                statsRepository.recordEvent(
                     appPackage = appPackage,
                     host = host,
                     path = path,
@@ -111,7 +111,7 @@ class HttpTrafficOptimizer(
                 appPackage: String,
                 reason: String
             ) {
-                statsSink.recordBypassHost(type, host, appPackage, reason)
+                statsRepository.recordBypassHost(type, host, appPackage, reason)
             }
         },
         protectSocket = protectSocket
@@ -350,7 +350,11 @@ class HttpTrafficOptimizer(
                     }
                     upOut.flush()
 
-                    val response = readHttpResponse(upIn, request.method) ?: break
+                    val response = readHttpResponse(upIn, request.method)
+                    if (response == null) {
+                        shouldCloseAfterResponse = true
+                        return@use
+                    }
 
                     // Inspect for Cloudflare protection
                     val multiHeaders = response.headers.mapValues { listOf(it.value) }

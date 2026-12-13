@@ -77,6 +77,7 @@ fun DashboardScreen(
     val topApps by viewModel.topApps.collectAsState()
     val topDomains by viewModel.topDomains.collectAsState()
     val detectedPrivateDns by viewModel.privateDnsStatus.collectAsState()
+    val caCertInstalled by viewModel.caCertInstalled.collectAsState()
 
     val fontScale = LocalDensity.current.fontScale
     val configuration = LocalConfiguration.current

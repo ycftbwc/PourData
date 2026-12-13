@@ -84,7 +84,7 @@ class RootCaInstallerTest {
         assertTrue(script.contains("rm -f /data/misc/user/*/cacerts-added/\${HASH_BASE}.*"))
         assertTrue(script.contains("[ -f \"\$_f\" ]"))
         assertTrue(script.contains("ps -A"))
-        assertTrue(script.contains("/proc/*/ns/mnt"))
+        assertTrue(script.contains("/proc/[0-9]*/ns/mnt"))
     }
 
     @Test

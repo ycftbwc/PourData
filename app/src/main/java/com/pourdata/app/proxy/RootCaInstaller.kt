@@ -207,7 +207,8 @@ object RootCaInstaller {
             trap cleanup EXIT
 
             # Remove stale user-added certs and any user-disabled tombstone entries for this CA hash
-            rm -f /data/misc/user/*/cacerts-added/${'$'}{HASH_BASE}.* /data/misc/user/*/cacerts-removed/${'$'}{HASH_BASE}.* 2>/dev/null || true
+            rm -f /data/misc/user/*/cacerts-added/${'$'}{HASH_BASE}.* 2>/dev/null || true
+            rm -f /data/misc/user/*/cacerts-removed/${'$'}{HASH_BASE}.* 2>/dev/null || true
 
             cp "${'$'}CERT_SRC" "${'$'}CERT_TMP"
             chmod 644 "${'$'}CERT_TMP"

@@ -94,7 +94,7 @@ class CaCertificateManager(private val context: Context) {
             val now = System.currentTimeMillis()
             val notBefore = Date(now - 24L * 60L * 60L * 1000L)
             val notAfter = Date(now + 10L * 365L * 24L * 60L * 60L * 1000L)
-            val serial = BigInteger(128, random).abs()
+            val serial = BigInteger(127, random).add(BigInteger.ONE)
             val subject = X500Name("CN=PourData Local CA, O=PourData, C=US")
 
             val builder: X509v3CertificateBuilder = JcaX509v3CertificateBuilder(
@@ -230,13 +230,14 @@ class CaCertificateManager(private val context: Context) {
 
             val keyPair = generateRsaKeyPair(2048)
             val now = System.currentTimeMillis()
-            val notBefore = Date(now - 24L * 60L * 60L * 1000L)
-            val notAfter = Date(now + 365L * 24L * 60L * 60L * 1000L)
-            val serial = BigInteger(128, random).abs()
+            val notBefore = Date(now - 60L * 60L * 1000L)
+            val notAfter = Date(now + 90L * 24L * 60L * 60L * 1000L)
+            val serial = BigInteger(127, random).add(BigInteger.ONE)
 
+            val cleanHost = hostname.trim().removePrefix("[").removeSuffix("]")
             val issuer = X500Name.getInstance(caCert.subjectX500Principal.encoded)
             val subject = X500NameBuilder(BCStyle.INSTANCE)
-                .addRDN(BCStyle.CN, hostname.take(64))
+                .addRDN(BCStyle.CN, cleanHost.take(64))
                 .build()
 
             val builder = JcaX509v3CertificateBuilder(
@@ -271,8 +272,7 @@ class CaCertificateManager(private val context: Context) {
                 extUtils.createSubjectKeyIdentifier(keyPair.public)
             )
 
-            val cleanHost = hostname.removePrefix("[").removeSuffix("]")
-            val sanType = if (isIpLiteral(hostname)) GeneralName.iPAddress else GeneralName.dNSName
+            val sanType = if (isIpLiteral(cleanHost)) GeneralName.iPAddress else GeneralName.dNSName
             val san = GeneralNames(GeneralName(sanType, cleanHost))
             builder.addExtension(Extension.subjectAlternativeName, false, san)
 

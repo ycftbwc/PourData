@@ -173,6 +173,23 @@ object DnsPacket {
         return out.toByteArray()
     }
 
+    fun buildEmptyNoErrorResponse(query: ParsedDnsQuery): ByteArray {
+        val out = ByteArrayOutputStream()
+        val rdAndOpcode = query.header.flags and 0x7900
+        val flags = 0x8080 or rdAndOpcode // QR=1, RA=1, RCODE=0 (NOERROR)
+
+        writeUInt16(out, query.header.id)
+        writeUInt16(out, flags)
+        writeUInt16(out, 1) // QDCOUNT=1
+        writeUInt16(out, 0) // ANCOUNT=0
+        writeUInt16(out, 0) // NSCOUNT=0
+        writeUInt16(out, 0) // ARCOUNT=0
+
+        // Copy original question section
+        out.write(query.rawBytes, HEADER_SIZE, query.questionEndOffset - HEADER_SIZE)
+        return out.toByteArray()
+    }
+
     private fun readUInt16(data: ByteArray, offset: Int): Int {
         return ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
     }

@@ -29,5 +29,6 @@ class SessionStatsTest {
     fun `default AppSettings enables localCdnAllowVersionFallback`() {
         val defaults = AppSettings()
         assertTrue(defaults.localCdnAllowVersionFallback)
+        assertEquals(false, defaults.rootCaAutoInstallEnabled)
     }
 }

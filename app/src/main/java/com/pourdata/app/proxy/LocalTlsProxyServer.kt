@@ -134,6 +134,10 @@ class LocalTlsProxyServer(
             val targetPort = meta?.targetPort ?: 443
             val appPackage = meta?.appPackage ?: "unknown"
 
+            try {
+                client.soTimeout = 15_000
+            } catch (_: Exception) {
+            }
             val pushbackIn = PushbackInputStream(client.getInputStream(), PEEK_BUFFER_SIZE)
             val peekBuf = ByteArray(PEEK_BUFFER_SIZE)
             var peekLen = try {
@@ -166,6 +170,10 @@ class LocalTlsProxyServer(
                     }
                 }
             }
+            try {
+                client.soTimeout = 0
+            } catch (_: Exception) {
+            }
             pushbackIn.unread(peekBuf, 0, peekLen)
 
             val helloInfo = TlsClientHelloInspector.inspectClientHello(peekBuf, peekLen)
@@ -174,8 +182,10 @@ class LocalTlsProxyServer(
 
             val isNonHttpAlpn = helloInfo.alpnProtocols.isNotEmpty() &&
                 helloInfo.alpnProtocols.none { it.startsWith("http/", ignoreCase = true) || it == "h2" }
+            val missingSniInTls = helloInfo.isTls && helloInfo.sniHostname.isNullOrBlank()
 
             val shouldBypass = !settings.deepOptimizationEnabled ||
+                missingSniInTls ||
                 TlsClientHelloInspector.isNonHttpPort(targetPort) ||
                 isNonHttpAlpn ||
                 (settings.autoBypassCloudflare && cloudflareBypassDetector.isCachedBypassHost(sni)) ||
@@ -184,6 +194,7 @@ class LocalTlsProxyServer(
             if (shouldBypass) {
                 val bypassReason = when {
                     !settings.deepOptimizationEnabled -> "Deep optimization off"
+                    missingSniInTls -> "Missing SNI / ECH"
                     TlsClientHelloInspector.isNonHttpPort(targetPort) -> "Non-HTTP port $targetPort"
                     isNonHttpAlpn -> "Non-HTTP ALPN"
                     settings.autoBypassCloudflare && cloudflareBypassDetector.isCachedBypassHost(sni) -> "Cloudflare bypass cache"

@@ -252,7 +252,8 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
                 val result = RootCaInstaller.install(getApplication(), cert, pem)
                 _rootInstallResult.value = result
                 if (result.success) {
-                    _caCertInstalled.value = container.caCertificateManager.isUserCaInstalled()
+                    container.settingsRepository.update { it.copy(rootCaAutoInstallEnabled = true) }
+                    refreshCaStatus()
                 }
             } catch (e: Exception) {
                 _rootInstallResult.value = RootCaInstaller.InstallResult(

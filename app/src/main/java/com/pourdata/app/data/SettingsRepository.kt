@@ -23,7 +23,8 @@ data class AppSettings(
     val autoBypassCertPinning: Boolean = true,
     val dropQuicInDeepMode: Boolean = true,
     val upstreamDns: String = "1.1.1.1",
-    val caCertInstalledConfirmed: Boolean = false
+    val caCertInstalledConfirmed: Boolean = false,
+    val rootCaAutoInstallEnabled: Boolean = false
 )
 
 class SettingsRepository(context: Context) {
@@ -59,6 +60,7 @@ class SettingsRepository(context: Context) {
             put(KEY_DROP_QUIC_IN_DEEP_MODE, current.dropQuicInDeepMode)
             put(KEY_UPSTREAM_DNS, current.upstreamDns)
             put(KEY_CA_CERT_CONFIRMED, current.caCertInstalledConfirmed)
+            put(KEY_ROOT_CA_AUTO_INSTALL, current.rootCaAutoInstallEnabled)
         }.toString(2)
     }
 
@@ -82,7 +84,8 @@ class SettingsRepository(context: Context) {
                 autoBypassCertPinning = obj.optBoolean(KEY_AUTO_BYPASS_CERT_PINNING, current.autoBypassCertPinning),
                 dropQuicInDeepMode = obj.optBoolean(KEY_DROP_QUIC_IN_DEEP_MODE, current.dropQuicInDeepMode),
                 upstreamDns = obj.optString(KEY_UPSTREAM_DNS, current.upstreamDns).ifBlank { "1.1.1.1" },
-                caCertInstalledConfirmed = obj.optBoolean(KEY_CA_CERT_CONFIRMED, current.caCertInstalledConfirmed)
+                caCertInstalledConfirmed = obj.optBoolean(KEY_CA_CERT_CONFIRMED, current.caCertInstalledConfirmed),
+                rootCaAutoInstallEnabled = obj.optBoolean(KEY_ROOT_CA_AUTO_INSTALL, current.rootCaAutoInstallEnabled)
             )
             _settings.value = imported
             saveToPrefs(imported)
@@ -120,7 +123,8 @@ class SettingsRepository(context: Context) {
             autoBypassCertPinning = prefs.getBoolean(KEY_AUTO_BYPASS_CERT_PINNING, defaults.autoBypassCertPinning),
             dropQuicInDeepMode = prefs.getBoolean(KEY_DROP_QUIC_IN_DEEP_MODE, defaults.dropQuicInDeepMode),
             upstreamDns = prefs.getString(KEY_UPSTREAM_DNS, defaults.upstreamDns) ?: defaults.upstreamDns,
-            caCertInstalledConfirmed = prefs.getBoolean(KEY_CA_CERT_CONFIRMED, defaults.caCertInstalledConfirmed)
+            caCertInstalledConfirmed = prefs.getBoolean(KEY_CA_CERT_CONFIRMED, defaults.caCertInstalledConfirmed),
+            rootCaAutoInstallEnabled = prefs.getBoolean(KEY_ROOT_CA_AUTO_INSTALL, defaults.rootCaAutoInstallEnabled)
         )
     }
 
@@ -142,6 +146,7 @@ class SettingsRepository(context: Context) {
             .putBoolean(KEY_DROP_QUIC_IN_DEEP_MODE, s.dropQuicInDeepMode)
             .putString(KEY_UPSTREAM_DNS, s.upstreamDns)
             .putBoolean(KEY_CA_CERT_CONFIRMED, s.caCertInstalledConfirmed)
+            .putBoolean(KEY_ROOT_CA_AUTO_INSTALL, s.rootCaAutoInstallEnabled)
             .apply()
     }
 
@@ -165,5 +170,6 @@ class SettingsRepository(context: Context) {
         private const val KEY_DROP_QUIC_IN_DEEP_MODE = "drop_quic_in_deep_mode"
         private const val KEY_UPSTREAM_DNS = "upstream_dns"
         private const val KEY_CA_CERT_CONFIRMED = "ca_cert_installed_confirmed"
+        private const val KEY_ROOT_CA_AUTO_INSTALL = "root_ca_auto_install_enabled"
     }
 }

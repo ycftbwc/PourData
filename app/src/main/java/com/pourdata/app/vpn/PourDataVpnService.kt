@@ -12,6 +12,7 @@ import com.pourdata.app.data.AppRuleEntity
 import com.pourdata.app.dns.DnsPacket
 import com.pourdata.app.dns.DnsUpstreamForwarder
 import com.pourdata.app.proxy.LocalTlsProxyServer
+import com.pourdata.app.proxy.RootCaInstaller
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -191,6 +192,19 @@ class PourDataVpnService : VpnService() {
 
         startPacketLoop()
         startNotificationUpdater()
+
+        if (settings.deepOptimizationEnabled && settings.rootCaAutoInstallEnabled) {
+            serviceScope.launch(Dispatchers.IO) {
+                try {
+                    val cert = container.caCertificateManager.getRootCaCertificate()
+                    if (!RootCaInstaller.isInstalledInZygote(cert)) {
+                        val pem = container.caCertificateManager.getRootCaPemString()
+                        RootCaInstaller.install(this@PourDataVpnService, cert, pem)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     private fun startPacketLoop() {
@@ -295,6 +309,16 @@ class PourDataVpnService : VpnService() {
                                 trackersDelta = 1L,
                                 requestsDelta = 1L
                             )
+                            continue
+                        } else if (
+                            settings.deepOptimizationEnabled &&
+                            settings.dropQuicInDeepMode &&
+                            !isPaused &&
+                            (query.question.qType == DnsPacket.TYPE_HTTPS || query.question.qType == DnsPacket.TYPE_SVCB)
+                        ) {
+                            val emptyResponse = DnsPacket.buildEmptyNoErrorResponse(query)
+                            val responsePacket = IpPacketParser.buildUdpResponsePacket(packetInfo, emptyResponse)
+                            writeTunPacket(output, responsePacket)
                             continue
                         } else {
                             // Forward DNS query to upstream

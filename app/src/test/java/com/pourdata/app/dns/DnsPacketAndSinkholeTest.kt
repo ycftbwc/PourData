@@ -163,4 +163,28 @@ class DnsPacketAndSinkholeTest {
         assertTrue(engine.isBlocked("cloudflare-dns.com", blockDoh = true).blocked)
         assertTrue(engine.isBlocked("dns.quad9.net", blockDoh = true).blocked)
     }
+
+    @Test
+    fun buildEmptyNoErrorResponseForHttpsAndSvcb() {
+        for (qType in listOf(DnsPacket.TYPE_HTTPS, DnsPacket.TYPE_SVCB)) {
+            val rawQuery = DnsPacket.buildQuery("www.google.com", qType = qType, id = 0x99AA)
+            val parsed = DnsPacket.parseQuery(rawQuery)!!
+            val response = DnsPacket.buildEmptyNoErrorResponse(parsed)
+
+            assertEquals(0x99AA, readUInt16(response, 0))
+            val flags = readUInt16(response, 2)
+            assertTrue("QR bit must be 1", (flags and 0x8000) != 0)
+            assertTrue("RA bit must be 1", (flags and 0x0080) != 0)
+            assertEquals("RCODE must be 0 (NOERROR)", 0, flags and 0x000F)
+            assertEquals(1, readUInt16(response, 4)) // QDCOUNT=1
+            assertEquals(0, readUInt16(response, 6)) // ANCOUNT=0
+            assertEquals(0, readUInt16(response, 8)) // NSCOUNT=0
+            assertEquals(0, readUInt16(response, 10)) // ARCOUNT=0
+            assertEquals(rawQuery.size, response.size)
+            assertArrayEquals(
+                rawQuery.copyOfRange(12, rawQuery.size),
+                response.copyOfRange(12, response.size)
+            )
+        }
+    }
 }

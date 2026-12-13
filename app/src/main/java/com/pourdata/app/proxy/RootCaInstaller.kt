@@ -55,6 +55,34 @@ object RootCaInstaller {
         }
     }
 
+    suspend fun isInstalledInZygote(cert: X509Certificate): Boolean = withContext(Dispatchers.IO) {
+        val filename = subjectHashOldFilename(cert)
+        try {
+            val checkCmd = """
+                export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
+                Z=${'$'}(pidof zygote64 2>/dev/null || pidof zygote 2>/dev/null || echo 1)
+                Z=${'$'}{Z%% *}
+                if command -v nsenter >/dev/null 2>&1; then
+                  nsenter -t "${'$'}Z" -m /system/bin/sh -c "ls '/system/etc/security/cacerts/$filename' && { [ ! -d /apex/com.android.conscrypt/cacerts ] || ls '/apex/com.android.conscrypt/cacerts/$filename'; }"
+                else
+                  ls '/system/etc/security/cacerts/$filename' && { [ ! -d /apex/com.android.conscrypt/cacerts ] || ls '/apex/com.android.conscrypt/cacerts/$filename'; }
+                fi
+            """.trimIndent()
+            val process = ProcessBuilder("su", "-c", checkCmd)
+                .redirectErrorStream(true)
+                .start()
+            val completed = process.waitFor(ROOT_CHECK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            if (!completed) {
+                process.destroyForcibly()
+                return@withContext false
+            }
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            process.exitValue() == 0 && output.contains(filename)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     suspend fun install(
         context: Context,
         cert: X509Certificate,
@@ -68,41 +96,68 @@ object RootCaInstaller {
 
             val script = """
                 set -e
+                export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
                 CERT_SRC='$escapedCachePath'
                 CERT_TMP='/data/local/tmp/pourdata-ca.pem'
                 HASH_NAME='$filename'
+                STAGE='/data/local/tmp/pd-ca-stage'
+                SYS_DIR='/system/etc/security/cacerts'
+                APEX_DIR='/apex/com.android.conscrypt/cacerts'
+
                 cp "${'$'}CERT_SRC" "${'$'}CERT_TMP"
                 chmod 644 "${'$'}CERT_TMP"
-                SRC=/system/etc/security/cacerts
-                [ -d /apex/com.android.conscrypt/cacerts ] && SRC=/apex/com.android.conscrypt/cacerts
-                TMP=/data/local/tmp/pd-ca
-                rm -rf "${'$'}TMP"
-                mkdir -p -m 700 "${'$'}TMP"
-                cp "${'$'}SRC"/* "${'$'}TMP"/
-                cp "${'$'}CERT_TMP" "${'$'}TMP/${'$'}HASH_NAME"
-                chmod 644 "${'$'}TMP/${'$'}HASH_NAME"
-                chown root:root "${'$'}TMP/${'$'}HASH_NAME"
-                if ! mount | grep -q ' on /system/etc/security/cacerts type tmpfs'; then
-                  mount -t tmpfs tmpfs /system/etc/security/cacerts
+
+                SRC="${'$'}SYS_DIR"
+                [ -d "${'$'}APEX_DIR" ] && SRC="${'$'}APEX_DIR"
+
+                rm -rf "${'$'}STAGE"
+                mkdir -p -m 755 "${'$'}STAGE"
+                cp "${'$'}SRC"/* "${'$'}STAGE"/ 2>/dev/null || true
+                cp "${'$'}CERT_TMP" "${'$'}STAGE/${'$'}HASH_NAME"
+                chown 0:0 "${'$'}STAGE" "${'$'}STAGE"/* 2>/dev/null || true
+                chmod 755 "${'$'}STAGE"
+                chmod 644 "${'$'}STAGE"/*
+                chcon -R u:object_r:system_file:s0 "${'$'}STAGE" 2>/dev/null || true
+
+                APPLY_NS_CMD='
+                  export PATH=/system/bin:/system/xbin:/sbin:$PATH
+                  if ! grep -q " /system/etc/security/cacerts tmpfs " /proc/self/mounts 2>/dev/null; then
+                    mount -t tmpfs tmpfs /system/etc/security/cacerts
+                  fi
+                  cp /data/local/tmp/pd-ca-stage/* /system/etc/security/cacerts/
+                  chown 0:0 /system/etc/security/cacerts /system/etc/security/cacerts/* 2>/dev/null || true
+                  chmod 755 /system/etc/security/cacerts
+                  chmod 644 /system/etc/security/cacerts/*
+                  chcon -R u:object_r:system_file:s0 /system/etc/security/cacerts 2>/dev/null || true
+                  if [ -d /apex/com.android.conscrypt/cacerts ]; then
+                    if ! grep -q " /apex/com.android.conscrypt/cacerts tmpfs " /proc/self/mounts 2>/dev/null; then
+                      mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts 2>/dev/null || true
+                    fi
+                  fi
+                '
+
+                if command -v nsenter >/dev/null 2>&1; then
+                  nsenter -t 1 -m /system/bin/sh -c "${'$'}APPLY_NS_CMD" || /system/bin/sh -c "${'$'}APPLY_NS_CMD"
+                else
+                  /system/bin/sh -c "${'$'}APPLY_NS_CMD"
                 fi
-                chown root:root /system/etc/security/cacerts
-                chmod 755 /system/etc/security/cacerts
-                chcon u:object_r:system_file:s0 /system/etc/security/cacerts 2>/dev/null || true
-                cp "${'$'}TMP"/* /system/etc/security/cacerts/
-                chown root:root /system/etc/security/cacerts/*
-                chmod 644 /system/etc/security/cacerts/*
-                chcon u:object_r:system_file:s0 /system/etc/security/cacerts/* 2>/dev/null || true
-                if [ -d /apex/com.android.conscrypt/cacerts ]; then
-                  mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts
-                  ZYGOTES="${'$'}(pidof zygote 2>/dev/null || true) ${'$'}(pidof zygote64 2>/dev/null || true) ${'$'}(pidof webview_zygote 2>/dev/null || true) ${'$'}(pidof usap32 2>/dev/null || true) ${'$'}(pidof usap64 2>/dev/null || true)"
-                  for Z in ${'$'}ZYGOTES; do
-                    nsenter --mount=/proc/${'$'}Z/ns/mnt -- /bin/mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts 2>/dev/null || true
-                    for P in ${'$'}(ps -A -o PID,PPID 2>/dev/null | awk -v z=${'$'}Z '${'$'}2==z{print ${'$'}1}'); do
-                      nsenter --mount=/proc/${'$'}P/ns/mnt -- /bin/mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts 2>/dev/null || true
-                    done
+
+                if command -v nsenter >/dev/null 2>&1; then
+                  SEEN_NS=" ${'$'}(readlink /proc/1/ns/mnt 2>/dev/null || true) "
+                  for NS_LINK in /proc/[0-9]*/ns/mnt; do
+                    PID="${'$'}{NS_LINK#/proc/}"
+                    PID="${'$'}{PID%/ns/mnt}"
+                    NS_ID="${'$'}(readlink "${'$'}NS_LINK" 2>/dev/null || true)"
+                    [ -z "${'$'}NS_ID" ] && continue
+                    case "${'$'}SEEN_NS" in
+                      *" ${'$'}NS_ID "*) continue ;;
+                    esac
+                    SEEN_NS="${'$'}SEEN_NS${'$'}NS_ID "
+                    nsenter -t "${'$'}PID" -m /system/bin/sh -c "${'$'}APPLY_NS_CMD" 2>/dev/null || true
                   done
                 fi
-                rm -rf "${'$'}TMP" "${'$'}CERT_TMP"
+
+                rm -rf "${'$'}STAGE" "${'$'}CERT_TMP"
             """.trimIndent() + "\n"
 
             val process = ProcessBuilder("su", "-c", "sh")
@@ -131,8 +186,25 @@ object RootCaInstaller {
                 )
             }
 
-            // Verify the certificate is present in /system/etc/security/cacerts/
-            val verifyProcess = ProcessBuilder("su", "-c", "ls /system/etc/security/cacerts/$filename")
+            // Verify the certificate is present in PID 1 and zygote64/zygote mount namespaces
+            val verifyCmd = """
+                export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
+                Z=${'$'}(pidof zygote64 2>/dev/null || pidof zygote 2>/dev/null || echo 1)
+                Z=${'$'}{Z%% *}
+                if command -v nsenter >/dev/null 2>&1; then
+                  nsenter -t 1 -m ls '/system/etc/security/cacerts/$filename'
+                  nsenter -t "${'$'}Z" -m ls '/system/etc/security/cacerts/$filename'
+                  if nsenter -t "${'$'}Z" -m /system/bin/sh -c '[ -d /apex/com.android.conscrypt/cacerts ]'; then
+                    nsenter -t "${'$'}Z" -m ls '/apex/com.android.conscrypt/cacerts/$filename'
+                  fi
+                else
+                  ls '/system/etc/security/cacerts/$filename'
+                  if [ -d /apex/com.android.conscrypt/cacerts ]; then
+                    ls '/apex/com.android.conscrypt/cacerts/$filename'
+                  fi
+                fi
+            """.trimIndent()
+            val verifyProcess = ProcessBuilder("su", "-c", verifyCmd)
                 .redirectErrorStream(true)
                 .start()
             val verifyCompleted = verifyProcess.waitFor(ROOT_CHECK_TIMEOUT_SECONDS, TimeUnit.SECONDS)

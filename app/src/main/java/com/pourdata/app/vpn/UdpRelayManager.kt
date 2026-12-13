@@ -170,8 +170,8 @@ class UdpRelayManager(
     }
 
     companion object {
-        private const val MAX_UDP_PAYLOAD = 1452
+        private const val MAX_UDP_PAYLOAD = 65507
         private const val REAPER_INTERVAL_MS = 10_000L
-        private const val IDLE_TIMEOUT_MS = 30_000L
+        private const val IDLE_TIMEOUT_MS = 120_000L
     }
 }

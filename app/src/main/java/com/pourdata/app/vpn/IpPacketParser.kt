@@ -390,7 +390,7 @@ object IpPacketParser {
         return when (packetInfo.ipVersion) {
             4 -> {
                 if (srcBytes.size != 4 || dstBytes.size != 4) return null
-                val quotedLen = minOf(packetInfo.headerLength + 8, packetInfo.totalLength, rawLength)
+                val quotedLen = minOf(packetInfo.totalLength, rawLength, 548)
                 if (quotedLen <= 0) return null
                 val icmpLen = 8 + quotedLen
                 val totalLen = 20 + icmpLen

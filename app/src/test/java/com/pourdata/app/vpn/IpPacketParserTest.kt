@@ -200,6 +200,34 @@ class IpPacketParserTest {
     }
 
     @Test
+    fun `buildIcmpUnreachablePacket quotes up to 548 bytes for large IPv4 packet`() {
+        val src = InetAddress.getByName("10.0.0.2")
+        val dst = InetAddress.getByName("93.184.216.34")
+        val largePayload = ByteArray(1200) { (it and 0xFF).toByte() }
+        val rawUdp = IpPacketParser.buildUdpResponsePacket(
+            IpPacketInfo(
+                ipVersion = 4,
+                protocol = 17,
+                srcAddress = dst,
+                dstAddress = src,
+                srcPort = 443,
+                dstPort = 54321,
+                headerLength = 20,
+                totalLength = 28 + largePayload.size,
+                payloadOffset = 28,
+                payloadLength = largePayload.size
+            ),
+            largePayload
+        )
+        val parsed = IpPacketParser.parse(rawUdp, rawUdp.size)!!
+        val icmp = IpPacketParser.buildIcmpUnreachablePacket(parsed, rawUdp, rawUdp.size)!!
+        assertEquals(20 + 8 + 548, icmp.size)
+        assertEquals(0, IpPacketParser.computeChecksum(icmp, 0, 20))
+        assertEquals(0, IpPacketParser.computeChecksum(icmp, 20, icmp.size - 20))
+        assertArrayEquals(rawUdp.copyOfRange(0, 548), icmp.copyOfRange(28, 28 + 548))
+    }
+
+    @Test
     fun `buildIcmpUnreachablePacket builds valid IPv6 Type 1 Code 4`() {
         val src = InetAddress.getByName("fd00::2")
         val dst = InetAddress.getByName("2606:4700::1")

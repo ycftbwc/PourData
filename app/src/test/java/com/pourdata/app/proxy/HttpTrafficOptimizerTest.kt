@@ -201,4 +201,90 @@ class HttpTrafficOptimizerTest {
         assertFalse(decompressed.contains("integrity="))
         assertFalse(decompressed.contains("crossorigin="))
     }
+
+    @Test
+    fun `chunked response with trailers is read cleanly and followed by next keep-alive request`() {
+        val (optimizer, _) = createOptimizer()
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            server.use { ss ->
+                ss.accept().use { s ->
+                    val inp = s.getInputStream().bufferedReader(StandardCharsets.ISO_8859_1)
+                    while (true) {
+                        val line = inp.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val resp = buildString {
+                        append("HTTP/1.1 200 OK\r\n")
+                        append("Transfer-Encoding: chunked\r\n")
+                        append("Connection: close\r\n\r\n")
+                        append("5\r\nhello\r\n")
+                        append("0\r\n")
+                        append("X-Checksum: abc123\r\n")
+                        append("X-Extra: trailer\r\n")
+                        append("\r\n")
+                    }
+                    s.getOutputStream().write(resp.toByteArray(StandardCharsets.ISO_8859_1))
+                    s.getOutputStream().flush()
+                }
+                ss.accept().use { s ->
+                    val inp = s.getInputStream().bufferedReader(StandardCharsets.ISO_8859_1)
+                    while (true) {
+                        val line = inp.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    s.getOutputStream().write(resp.toByteArray(StandardCharsets.ISO_8859_1))
+                    s.getOutputStream().flush()
+                }
+            }
+        }
+        serverThread.start()
+
+        val requests = buildString {
+            append("GET /chunked HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            append("GET /next HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        }.toByteArray(StandardCharsets.ISO_8859_1)
+        val clientOut = ByteArrayOutputStream()
+
+        val count = optimizer.handleHttpSession(
+            clientIn = ByteArrayInputStream(requests),
+            clientOut = clientOut,
+            targetHost = "127.0.0.1",
+            targetPort = server.localPort,
+            isTls = false,
+            appPackage = "com.example.test"
+        )
+        serverThread.join(3000)
+
+        assertEquals(2, count)
+        val rawStr = String(clientOut.toByteArray(), StandardCharsets.ISO_8859_1)
+        assertTrue(rawStr.contains("hello"))
+        assertTrue(rawStr.contains("HTTP/1.1 204 No Content"))
+    }
+
+    @Test
+    fun `upstream failure before response writes 502 Bad Gateway`() {
+        val (optimizer, _) = createOptimizer()
+        val closedServer = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val unusedPort = closedServer.localPort
+        closedServer.close()
+
+        val requests = "GET /fail HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            .toByteArray(StandardCharsets.ISO_8859_1)
+        val clientOut = ByteArrayOutputStream()
+
+        val count = optimizer.handleHttpSession(
+            clientIn = ByteArrayInputStream(requests),
+            clientOut = clientOut,
+            targetHost = "127.0.0.1",
+            targetPort = unusedPort,
+            isTls = false,
+            appPackage = "com.example.test"
+        )
+
+        assertEquals(1, count)
+        val rawStr = String(clientOut.toByteArray(), StandardCharsets.ISO_8859_1)
+        assertTrue(rawStr.contains("HTTP/1.1 502 Bad Gateway"))
+    }
 }

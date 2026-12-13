@@ -59,6 +59,9 @@ class TcpRelayManager(
         @Volatile var socket: Socket? = null,
         @Volatile var readerJob: Job? = null,
         @Volatile var writerJob: Job? = null,
+        @Volatile var remoteFinSent: Boolean = false,
+        @Volatile var clientFinReceived: Boolean = false,
+        @Volatile var pendingFinSeq: Long? = null,
         val outboundChannel: Channel<OutboundItem> = Channel(Channel.UNLIMITED),
         val outOfOrderSegments: MutableMap<Long, ByteArray> = HashMap(),
         val lastActivityMs: AtomicLong = AtomicLong(System.currentTimeMillis())
@@ -275,6 +278,16 @@ class TcpRelayManager(
             session.clientSeq = (session.clientSeq + nextSeg.size) and 0xFFFF_FFFFL
             session.outboundChannel.trySend(OutboundItem.Data(nextSeg))
         }
+        if (session.pendingFinSeq == session.clientSeq) {
+            session.pendingFinSeq = null
+            session.clientFinReceived = true
+            session.clientSeq = (session.clientSeq + 1L) and 0xFFFF_FFFFL
+            sendAck(session)
+            session.outboundChannel.trySend(OutboundItem.ShutdownOutput)
+            if (session.remoteFinSent && sessions.remove(session.key, session)) {
+                closeSession(session, sendRst = false)
+            }
+        }
     }
 
     private fun startRemoteWriter(session: TcpSession, socket: Socket) {
@@ -293,22 +306,27 @@ class TcpRelayManager(
                     }
                 }
             } catch (_: IOException) {
-                if (sessions.remove(session.key, session)) {
-                    closeSession(session, sendRst = true)
-                }
+                // Do not send RST or remove session here; let startRemoteReader drain response and send FIN+ACK
             }
         }
     }
 
     private fun handleFin(session: TcpSession, packetInfo: IpPacketInfo) {
-        if (session.state == TcpState.CLOSED) return
-        session.state = TcpState.CLOSE_WAIT
-        val finSeq = (packetInfo.tcpSeq + packetInfo.payloadLength + 1L) and 0xFFFF_FFFFL
-        if (((finSeq - session.clientSeq) and 0xFFFF_FFFFL) < 0x7FFF_FFFFL) {
-            session.clientSeq = finSeq
+        synchronized(session) {
+            if (session.state == TcpState.CLOSED) return
+            val finDataEnd = (packetInfo.tcpSeq + packetInfo.payloadLength) and 0xFFFF_FFFFL
+            if (finDataEnd == session.clientSeq) {
+                session.clientFinReceived = true
+                session.clientSeq = (finDataEnd + 1L) and 0xFFFF_FFFFL
+                sendAck(session)
+                session.outboundChannel.trySend(OutboundItem.ShutdownOutput)
+                if (session.remoteFinSent && sessions.remove(session.key, session)) {
+                    closeSession(session, sendRst = false)
+                }
+            } else if (((finDataEnd - session.clientSeq) and 0xFFFF_FFFFL) < 0x7FFF_FFFFL) {
+                session.pendingFinSeq = finDataEnd
+            }
         }
-        sendAck(session)
-        session.outboundChannel.trySend(OutboundItem.ShutdownOutput)
     }
 
     private fun startRemoteReader(session: TcpSession, socket: Socket) {
@@ -320,7 +338,7 @@ class TcpRelayManager(
                     val read = input.read(buffer)
                     if (read == -1) {
                         // Remote EOF -> send FIN+ACK to client
-                        if (sessions.remove(session.key, session)) {
+                        if (!session.remoteFinSent) {
                             val finAck = IpPacketParser.buildTcpPacket(
                                 ipVersion = session.ipVersion,
                                 srcAddress = session.serverAddress,
@@ -333,7 +351,11 @@ class TcpRelayManager(
                                 window = DEFAULT_WINDOW
                             )
                             session.serverSeq = (session.serverSeq + 1L) and 0xFFFF_FFFFL
+                            session.remoteFinSent = true
+                            session.state = TcpState.CLOSE_WAIT
                             writeTunPacket(finAck)
+                        }
+                        if (session.clientFinReceived && sessions.remove(session.key, session)) {
                             closeSession(session, sendRst = false)
                         }
                         break
@@ -364,7 +386,7 @@ class TcpRelayManager(
                 }
             } catch (_: IOException) {
                 if (sessions.remove(session.key, session)) {
-                    closeSession(session, sendRst = true)
+                    closeSession(session, sendRst = !session.remoteFinSent && !session.clientFinReceived)
                 }
             }
         }

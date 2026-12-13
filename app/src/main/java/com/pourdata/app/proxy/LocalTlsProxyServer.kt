@@ -41,10 +41,20 @@ class LocalTlsProxyServer(
         val appPackage: String
     )
 
+    private data class MitmMeta(
+        val sni: String,
+        val targetPort: Int,
+        val targetHost: String,
+        val appPackage: String
+    )
+
     private val connectionMetaMap = ConcurrentHashMap<Int, ConnectionMeta>()
+    private val mitmMetaMap = ConcurrentHashMap<Int, MitmMeta>()
     private var serverSocket: ServerSocket? = null
+    private var mitmServerSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
     private var acceptJob: Job? = null
+    private var mitmAcceptJob: Job? = null
 
     val localPort: Int
         get() = serverSocket?.localPort ?: -1
@@ -55,6 +65,8 @@ class LocalTlsProxyServer(
         }
         val ss = ServerSocket(0, 128, InetAddress.getByName("127.0.0.1"))
         serverSocket = ss
+        val mitmSs = ServerSocket(0, 128, InetAddress.getByName("127.0.0.1"))
+        mitmServerSocket = mitmSs
         val coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = coroutineScope
 
@@ -68,12 +80,24 @@ class LocalTlsProxyServer(
                 }
             }
         }
+        mitmAcceptJob = coroutineScope.launch {
+            while (isActive && !mitmSs.isClosed) {
+                try {
+                    val mitmSocket = mitmSs.accept()
+                    launch { handleMitmSocket(mitmSocket) }
+                } catch (_: Exception) {
+                    if (mitmSs.isClosed) break
+                }
+            }
+        }
         return ss.localPort
     }
 
     fun stop() {
         acceptJob?.cancel()
         acceptJob = null
+        mitmAcceptJob?.cancel()
+        mitmAcceptJob = null
         scope?.cancel()
         scope = null
         try {
@@ -81,7 +105,13 @@ class LocalTlsProxyServer(
         } catch (_: Exception) {
         }
         serverSocket = null
+        try {
+            mitmServerSocket?.close()
+        } catch (_: Exception) {
+        }
+        mitmServerSocket = null
         connectionMetaMap.clear()
+        mitmMetaMap.clear()
     }
 
     fun registerConnectionMeta(
@@ -106,12 +136,36 @@ class LocalTlsProxyServer(
 
             val pushbackIn = PushbackInputStream(client.getInputStream(), PEEK_BUFFER_SIZE)
             val peekBuf = ByteArray(PEEK_BUFFER_SIZE)
-            val peekLen = try {
+            var peekLen = try {
                 pushbackIn.read(peekBuf)
             } catch (_: Exception) {
                 -1
             }
             if (peekLen <= 0) return
+            if (peekBuf[0] == 0x16.toByte()) {
+                while (peekLen < 5) {
+                    val n = try {
+                        pushbackIn.read(peekBuf, peekLen, 5 - peekLen)
+                    } catch (_: Exception) {
+                        -1
+                    }
+                    if (n <= 0) break
+                    peekLen += n
+                }
+                if (peekLen >= 5) {
+                    val recordLen = 5 + (((peekBuf[3].toInt() and 0xFF) shl 8) or (peekBuf[4].toInt() and 0xFF))
+                    val targetLen = recordLen.coerceAtMost(PEEK_BUFFER_SIZE)
+                    while (peekLen < targetLen) {
+                        val n = try {
+                            pushbackIn.read(peekBuf, peekLen, targetLen - peekLen)
+                        } catch (_: Exception) {
+                            -1
+                        }
+                        if (n <= 0) break
+                        peekLen += n
+                    }
+                }
+            }
             pushbackIn.unread(peekBuf, 0, peekLen)
 
             val helloInfo = TlsClientHelloInspector.inspectClientHello(peekBuf, peekLen)
@@ -142,58 +196,67 @@ class LocalTlsProxyServer(
                     reason = bypassReason,
                     requestsDelta = 1L
                 )
-                rawPassthrough(pushbackIn, client.getOutputStream(), targetHost, targetPort)
+                rawPassthrough(client, pushbackIn, client.getOutputStream(), targetHost, targetPort)
                 return
             }
 
             if (helloInfo.isTls) {
-                var requestsCompleted = 0
+                client.tcpNoDelay = true
+                val mitmPort = mitmServerSocket?.localPort ?: return
+                val bridge = Socket()
                 try {
-                    val sslContext = caCertificateManager.createServerSslContext(sni)
-                    val sslSocket = sslContext.socketFactory.createSocket(
-                        client,
-                        sni,
-                        targetPort,
-                        true
-                    ) as SSLSocket
-                    sslSocket.useClientMode = false
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        val params = sslSocket.sslParameters
-                        params.applicationProtocols = arrayOf("http/1.1")
-                        sslSocket.sslParameters = params
-                    }
-                    sslSocket.startHandshake()
-
-                    requestsCompleted = httpTrafficOptimizer.handleHttpSession(
-                        clientIn = sslSocket.inputStream,
-                        clientOut = sslSocket.outputStream,
-                        targetHost = sni,
+                    bridge.tcpNoDelay = true
+                    bridge.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+                    mitmMetaMap[bridge.localPort] = MitmMeta(
+                        sni = sni,
                         targetPort = targetPort,
-                        isTls = true,
+                        targetHost = targetHost,
                         appPackage = appPackage
                     )
-                } catch (e: SSLHandshakeException) {
-                    if (settings.autoBypassCertPinning) {
-                        val reason = e.message ?: "SSLHandshakeException"
-                        certPinningBypassManager.recordPinningFailure(appPackage, sni, reason)
-                        statsRepository.recordBypassHost(
-                            type = "CERT_PINNING",
-                            host = sni,
-                            appPackage = appPackage,
-                            reason = reason
-                        )
+                    bridge.connect(
+                        InetSocketAddress(InetAddress.getByName("127.0.0.1"), mitmPort),
+                        CONNECT_TIMEOUT_MS
+                    )
+
+                    val bridgeOut = bridge.getOutputStream()
+                    val bridgeIn = bridge.getInputStream()
+                    bridgeOut.write(peekBuf, 0, peekLen)
+                    bridgeOut.flush()
+
+                    val clientRawIn = client.getInputStream()
+                    val clientOut = client.getOutputStream()
+
+                    val t1 = Thread {
+                        try {
+                            clientRawIn.copyTo(bridgeOut)
+                            bridgeOut.flush()
+                        } catch (_: Exception) {
+                        } finally {
+                            try {
+                                bridge.shutdownOutput()
+                            } catch (_: Exception) {
+                            }
+                        }
                     }
-                } catch (e: Exception) {
-                    val isPinningError = e is SSLException || e is EOFException || e is SocketException
-                    if (settings.autoBypassCertPinning && requestsCompleted == 0 && isPinningError) {
-                        val reason = e.message ?: e::class.java.simpleName
-                        certPinningBypassManager.recordPinningFailure(appPackage, sni, reason)
-                        statsRepository.recordBypassHost(
-                            type = "CERT_PINNING",
-                            host = sni,
-                            appPackage = appPackage,
-                            reason = reason
-                        )
+                    t1.start()
+
+                    try {
+                        bridgeIn.copyTo(clientOut)
+                        clientOut.flush()
+                    } catch (_: Exception) {
+                    } finally {
+                        try {
+                            client.shutdownOutput()
+                        } catch (_: Exception) {
+                        }
+                    }
+
+                    t1.join(5_000)
+                } catch (_: Exception) {
+                } finally {
+                    try {
+                        bridge.close()
+                    } catch (_: Exception) {
                     }
                 }
             } else if (TlsClientHelloInspector.isLikelyHttpPlaintext(peekBuf, peekLen)) {
@@ -213,12 +276,74 @@ class LocalTlsProxyServer(
                     reason = "Non-HTTP TCP stream",
                     requestsDelta = 1L
                 )
-                rawPassthrough(pushbackIn, client.getOutputStream(), targetHost, targetPort)
+                rawPassthrough(client, pushbackIn, client.getOutputStream(), targetHost, targetPort)
+            }
+        }
+    }
+
+    private fun handleMitmSocket(mitmSocket: Socket) {
+        mitmSocket.use { sock ->
+            val meta = mitmMetaMap.remove(sock.port) ?: return
+            val sni = meta.sni
+            val targetPort = meta.targetPort
+            val targetHost = meta.targetHost
+            val appPackage = meta.appPackage
+            val settings = settingsRepository.settings.value
+            var requestsCompleted = 0
+            try {
+                val sslContext = caCertificateManager.createServerSslContext(sni)
+                val sslSocket = sslContext.socketFactory.createSocket(
+                    sock,
+                    sni,
+                    targetPort,
+                    true
+                ) as SSLSocket
+                sslSocket.useClientMode = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val params = sslSocket.sslParameters
+                    params.applicationProtocols = arrayOf("http/1.1")
+                    sslSocket.sslParameters = params
+                }
+                sslSocket.startHandshake()
+
+                requestsCompleted = httpTrafficOptimizer.handleHttpSession(
+                    clientIn = sslSocket.inputStream,
+                    clientOut = sslSocket.outputStream,
+                    targetHost = sni,
+                    targetPort = targetPort,
+                    isTls = true,
+                    appPackage = appPackage,
+                    upstreamIp = targetHost
+                )
+            } catch (e: SSLHandshakeException) {
+                if (settings.autoBypassCertPinning) {
+                    val reason = e.message ?: "SSLHandshakeException"
+                    certPinningBypassManager.recordPinningFailure(appPackage, sni, reason)
+                    statsRepository.recordBypassHost(
+                        type = "CERT_PINNING",
+                        host = sni,
+                        appPackage = appPackage,
+                        reason = reason
+                    )
+                }
+            } catch (e: Exception) {
+                val isPinningError = e is SSLException || e is EOFException || e is SocketException
+                if (settings.autoBypassCertPinning && requestsCompleted == 0 && isPinningError) {
+                    val reason = e.message ?: e::class.java.simpleName
+                    certPinningBypassManager.recordPinningFailure(appPackage, sni, reason)
+                    statsRepository.recordBypassHost(
+                        type = "CERT_PINNING",
+                        host = sni,
+                        appPackage = appPackage,
+                        reason = reason
+                    )
+                }
             }
         }
     }
 
     private fun rawPassthrough(
+        client: Socket,
         clientIn: InputStream,
         clientOut: OutputStream,
         targetHost: String,
@@ -226,6 +351,8 @@ class LocalTlsProxyServer(
     ) {
         val upstream = Socket()
         try {
+            client.tcpNoDelay = true
+            upstream.tcpNoDelay = true
             if (!protectSocket(upstream)) return
             upstream.connect(InetSocketAddress(targetHost, targetPort), CONNECT_TIMEOUT_MS)
             upstream.use { up ->
@@ -237,6 +364,11 @@ class LocalTlsProxyServer(
                         clientIn.copyTo(upOut)
                         upOut.flush()
                     } catch (_: Exception) {
+                    } finally {
+                        try {
+                            up.shutdownOutput()
+                        } catch (_: Exception) {
+                        }
                     }
                 }
                 t1.start()
@@ -245,6 +377,11 @@ class LocalTlsProxyServer(
                     upIn.copyTo(clientOut)
                     clientOut.flush()
                 } catch (_: Exception) {
+                } finally {
+                    try {
+                        client.shutdownOutput()
+                    } catch (_: Exception) {
+                    }
                 }
 
                 t1.join(2_000)
@@ -254,7 +391,7 @@ class LocalTlsProxyServer(
     }
 
     companion object {
-        private const val PEEK_BUFFER_SIZE = 4096
+        private const val PEEK_BUFFER_SIZE = 16384 + 5
         private const val CONNECT_TIMEOUT_MS = 10_000
     }
 }

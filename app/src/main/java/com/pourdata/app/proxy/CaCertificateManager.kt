@@ -54,9 +54,11 @@ class CaCertificateManager(private val context: Context) {
         }
     }
 
+    private val bcProvider = BouncyCastleProvider()
+
     init {
         if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-            Security.addProvider(BouncyCastleProvider())
+            Security.addProvider(bcProvider)
         }
     }
 
@@ -115,8 +117,10 @@ class CaCertificateManager(private val context: Context) {
             )
 
             val signer = JcaContentSignerBuilder("SHA256WithRSAEncryption")
+                .setProvider(bcProvider)
                 .build(keyPair.private)
             val cert = JcaX509CertificateConverter()
+                .setProvider(bcProvider)
                 .getCertificate(builder.build(signer))
 
             val ks = KeyStore.getInstance("PKCS12")
@@ -262,13 +266,16 @@ class CaCertificateManager(private val context: Context) {
                 extUtils.createSubjectKeyIdentifier(keyPair.public)
             )
 
+            val cleanHost = hostname.removePrefix("[").removeSuffix("]")
             val sanType = if (isIpLiteral(hostname)) GeneralName.iPAddress else GeneralName.dNSName
-            val san = GeneralNames(GeneralName(sanType, hostname))
+            val san = GeneralNames(GeneralName(sanType, cleanHost))
             builder.addExtension(Extension.subjectAlternativeName, false, san)
 
             val signer = JcaContentSignerBuilder("SHA256WithRSAEncryption")
+                .setProvider(bcProvider)
                 .build(caKey)
             val cert = JcaX509CertificateConverter()
+                .setProvider(bcProvider)
                 .getCertificate(builder.build(signer))
 
             val entry = LeafCertEntry(cert, keyPair.private)

@@ -125,7 +125,8 @@ class HttpTrafficOptimizer(
         targetHost: String,
         targetPort: Int,
         isTls: Boolean,
-        appPackage: String
+        appPackage: String,
+        upstreamIp: String = targetHost
     ): Int {
         var requestsProcessed = 0
         while (true) {
@@ -318,9 +319,16 @@ class HttpTrafficOptimizer(
             // 7. Forward upstream
             val upstreamSocket = Socket()
             var shouldCloseAfterResponse = clientWantsClose
+            var responseWritten = false
             try {
-                if (!protectSocket(upstreamSocket)) break
-                upstreamSocket.connect(InetSocketAddress(targetHost, targetPort), CONNECT_TIMEOUT_MS)
+                if (!protectSocket(upstreamSocket)) {
+                    try { upstreamSocket.close() } catch (_: Exception) {}
+                    break
+                }
+                upstreamSocket.connect(
+                    InetSocketAddress(upstreamIp.ifBlank { targetHost }, targetPort),
+                    CONNECT_TIMEOUT_MS
+                )
                 upstreamSocket.soTimeout = READ_TIMEOUT_MS
 
                 val finalSocket: Socket = if (isTls) {
@@ -450,6 +458,7 @@ class HttpTrafficOptimizer(
                     }
                     setHeaderCI(finalHeaders, "Connection", clientConnectionHeader)
                     writeHttpResponse(clientOut, response.statusLine, finalHeaders, finalBody)
+                    responseWritten = true
 
                     if (isCloudflareRequestBypass) {
                         statsSink.recordEvent(
@@ -484,7 +493,18 @@ class HttpTrafficOptimizer(
                     }
                 }
             } catch (_: Exception) {
+                try { upstreamSocket.close() } catch (_: Exception) {}
                 shouldCloseAfterResponse = true
+            }
+            if (!responseWritten && shouldCloseAfterResponse) {
+                runCatching {
+                    writeHttpResponse(
+                        clientOut,
+                        "HTTP/1.1 502 Bad Gateway",
+                        linkedMapOf("Content-Length" to "0", "Connection" to "close"),
+                        ByteArray(0)
+                    )
+                }
             }
             if (shouldCloseAfterResponse) break
         }
@@ -678,7 +698,10 @@ class HttpTrafficOptimizer(
             val sizeLine = readLine(input) ?: break
             val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
             if (chunkSize == 0) {
-                readLine(input)
+                while (true) {
+                    val trailer = readLine(input)
+                    if (trailer.isNullOrEmpty()) break
+                }
                 break
             }
             out.write(readFixedBytes(input, chunkSize))

@@ -292,7 +292,7 @@ class HttpTrafficOptimizerTest {
     @Test
     fun `strips Alt-Svc response header when dropQuicInDeepMode is true`() {
         val (optimizer, _) = createOptimizer(
-            OptimizationSettings(dropQuicInDeepMode = true, localResponseCacheEnabled = false)
+            settings = AppSettings(dropQuicInDeepMode = true, localResponseCacheEnabled = false)
         )
         val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val port = server.localPort

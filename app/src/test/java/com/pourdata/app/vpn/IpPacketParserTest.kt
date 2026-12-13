@@ -164,7 +164,7 @@ class IpPacketParserTest {
         val src = InetAddress.getByName("10.0.0.2")
         val dst = InetAddress.getByName("93.184.216.34")
         val template = IpPacketInfo(
-            version = 4,
+            ipVersion = 4,
             protocol = 17,
             srcAddress = src,
             dstAddress = dst,
@@ -177,7 +177,7 @@ class IpPacketParserTest {
         )
         val rawUdp = IpPacketParser.buildUdpResponsePacket(
             IpPacketInfo(
-                version = 4,
+                ipVersion = 4,
                 protocol = 17,
                 srcAddress = dst,
                 dstAddress = src,
@@ -204,7 +204,7 @@ class IpPacketParserTest {
         val src = InetAddress.getByName("fd00::2")
         val dst = InetAddress.getByName("2606:4700::1")
         val template = IpPacketInfo(
-            version = 6,
+            ipVersion = 6,
             protocol = 17,
             srcAddress = src,
             dstAddress = dst,

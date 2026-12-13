@@ -16,6 +16,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.zip.GZIPInputStream
@@ -27,6 +28,8 @@ class HttpTrafficOptimizerTest {
     private class FakeTrafficStatsSink : TrafficStatsSink {
         var totalRequests: Long = 0L
         var localCdnHits: Long = 0L
+        var trackersBlocked: Long = 0L
+        var totalBytesSaved: Long = 0L
         val events: MutableList<String> = mutableListOf()
 
         override fun recordEvent(
@@ -47,6 +50,8 @@ class HttpTrafficOptimizerTest {
         ) {
             totalRequests += requestsDelta
             localCdnHits += localCdnDelta
+            trackersBlocked += trackersDelta
+            totalBytesSaved += bytesSaved
             events.add("$action:$host$path")
         }
 
@@ -70,7 +75,10 @@ class HttpTrafficOptimizerTest {
 
     private fun createOptimizer(
         cdnAssets: Map<String, ByteArray> = emptyMap(),
-        settings: AppSettings = AppSettings()
+        settings: AppSettings = AppSettings(),
+        isHostBlocked: (String) -> Boolean = { false },
+        protectSocket: (java.net.Socket) -> Boolean = { true },
+        resolveAlternateIps: (String) -> List<InetAddress> = { emptyList() }
     ): Pair<HttpTrafficOptimizer, FakeTrafficStatsSink> {
         val cacheDir = Files.createTempDirectory("pourdata_cache_test").toFile()
         tempDirs.add(cacheDir)
@@ -86,7 +94,9 @@ class HttpTrafficOptimizerTest {
             responseCache = LocalResponseCache(cacheDir),
             settingsProvider = { settings },
             statsSink = statsSink,
-            protectSocket = { true }
+            protectSocket = protectSocket,
+            resolveAlternateIps = resolveAlternateIps,
+            isHostBlocked = isHostBlocked
         )
         return optimizer to statsSink
     }
@@ -784,5 +794,108 @@ class HttpTrafficOptimizerTest {
         assertTrue(resp.startsWith("HTTP/1.1 502 Bad Gateway"))
         assertTrue(resp.contains("X-PourData-Error:"))
         assertTrue(resp.contains("PourData 502 Bad Gateway"))
+    }
+
+    @Test
+    fun `http tracker blocking stops upstream connect and updates tracker stats`() {
+        val (optimizer, stats) = createOptimizer(
+            settings = AppSettings(dnsAdBlockerEnabled = true),
+            isHostBlocked = { host -> host == "doubleclick.net" }
+        )
+        val out = ByteArrayOutputStream()
+        val req = "GET /pagead/ads.js HTTP/1.1\r\nHost: doubleclick.net\r\nConnection: close\r\n\r\n"
+            .toByteArray(StandardCharsets.ISO_8859_1)
+        optimizer.handleHttpSession(ByteArrayInputStream(req), out, "127.0.0.2", 1, true, "org.chromium.chrome")
+        val resp = String(out.toByteArray(), StandardCharsets.UTF_8)
+        assertTrue(resp.startsWith("HTTP/1.1 200 OK"))
+        assertTrue(resp.contains("X-PourData-Action: tracker-blocked"))
+        assertTrue(stats.events.any { it.startsWith("BLOCKED:doubleclick.net") })
+        assertEquals(1L, stats.trackersBlocked)
+        assertEquals(1L, stats.totalRequests)
+        assertTrue(stats.totalBytesSaved > 0L)
+    }
+
+    @Test
+    fun `upstream connect sets tcpNoDelay before protectSocket and skips resolveAlternateIps on primary hit`() {
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = thread(start = true) {
+            server.accept().use { s ->
+                val inp = s.getInputStream()
+                val buf = ByteArray(1024)
+                inp.read(buf)
+                s.getOutputStream().write(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+                        .toByteArray(StandardCharsets.ISO_8859_1)
+                )
+                s.getOutputStream().flush()
+            }
+        }
+        var altCalled = false
+        var noDelayWhenProtected = false
+        val (optimizer, _) = createOptimizer(
+            protectSocket = { sock ->
+                noDelayWhenProtected = sock.tcpNoDelay
+                true
+            },
+            resolveAlternateIps = {
+                altCalled = true
+                emptyList()
+            }
+        )
+        val out = ByteArrayOutputStream()
+        val req = "GET /ping HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+            .toByteArray(StandardCharsets.ISO_8859_1)
+        optimizer.handleHttpSession(ByteArrayInputStream(req), out, "127.0.0.1", port, false, "org.chromium.chrome")
+        serverThread.join(2_000)
+        server.close()
+
+        assertTrue(noDelayWhenProtected)
+        assertFalse(altCalled)
+        assertTrue(String(out.toByteArray(), StandardCharsets.ISO_8859_1).endsWith("OK"))
+    }
+
+    @Test
+    fun `idle client SocketTimeoutException before first request does not log PROXY_ERROR`() {
+        val (optimizer, stats) = createOptimizer()
+        val timeoutStream = object : java.io.InputStream() {
+            override fun read(): Int = throw SocketTimeoutException("Read timed out")
+        }
+        optimizer.handleHttpSession(timeoutStream, ByteArrayOutputStream(), "127.0.0.1", 80, false, "org.chromium.chrome")
+        assertTrue(stats.events.isEmpty())
+    }
+
+    @Test
+    fun `upstream connect lazily falls back to resolveAlternateIps when primary IP refuses connection`() {
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = thread(start = true) {
+            server.accept().use { s ->
+                val inp = s.getInputStream()
+                val buf = ByteArray(1024)
+                inp.read(buf)
+                s.getOutputStream().write(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nFALLBACK"
+                        .toByteArray(StandardCharsets.ISO_8859_1)
+                )
+                s.getOutputStream().flush()
+            }
+        }
+        var altCalled = false
+        val (optimizer, _) = createOptimizer(
+            resolveAlternateIps = {
+                altCalled = true
+                listOf(InetAddress.getByName("127.0.0.1"))
+            }
+        )
+        val out = ByteArrayOutputStream()
+        val req = "GET /fallback HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+            .toByteArray(StandardCharsets.ISO_8859_1)
+        optimizer.handleHttpSession(ByteArrayInputStream(req), out, "127.0.0.2", port, false, "org.chromium.chrome")
+        serverThread.join(2_000)
+        server.close()
+
+        assertTrue(altCalled)
+        assertTrue(String(out.toByteArray(), StandardCharsets.ISO_8859_1).endsWith("FALLBACK"))
     }
 }

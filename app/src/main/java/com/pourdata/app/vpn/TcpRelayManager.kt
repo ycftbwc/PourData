@@ -511,7 +511,7 @@ class TcpRelayManager(
 
     private fun startRemoteReader(session: TcpSession, socket: Socket) {
         session.readerJob = scope.launch(ioDispatcher) {
-            val buffer = ByteArray(MSS)
+            val buffer = ByteArray(RELAY_READ_BUFFER_BYTES)
             try {
                 val input = socket.getInputStream()
                 while (isActive) {
@@ -526,22 +526,7 @@ class TcpRelayManager(
                     }
                     if (read > 0) {
                         session.lastActivityMs.set(System.currentTimeMillis())
-                        waitForClientWindow(session, read)
-                        val chunk = buffer.copyOf(read)
-                        val pshAck = IpPacketParser.buildTcpPacket(
-                            ipVersion = session.ipVersion,
-                            srcAddress = session.serverAddress,
-                            dstAddress = session.clientAddress,
-                            srcPort = session.serverPort,
-                            dstPort = session.clientPort,
-                            seq = session.serverSeq,
-                            ack = session.clientSeq,
-                            flags = TCP_PSH or TCP_ACK,
-                            window = DEFAULT_WINDOW,
-                            payload = chunk
-                        )
-                        session.serverSeq = (session.serverSeq + read) and 0xFFFF_FFFFL
-                        writeTunPacket(pshAck)
+                        sendDataToClient(session, buffer.copyOf(read))
                     }
                 }
             } catch (_: IOException) {
@@ -671,6 +656,7 @@ class TcpRelayManager(
 
     companion object {
         private const val MSS = 1360
+        private const val RELAY_READ_BUFFER_BYTES = 16_384
         private const val DEFAULT_WINDOW = 65535
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val REAPER_INTERVAL_MS = 15_000L

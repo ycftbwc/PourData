@@ -12,6 +12,7 @@ import com.pourdata.app.localcdn.LocalCdnEngine
 import com.pourdata.app.rules.HeaderOptimizer
 import com.pourdata.app.rules.UrlTrackingParamStripper
 import com.pourdata.app.rules.WebFontFilter
+import com.pourdata.app.vpn.connectProtectedUpstream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -19,8 +20,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
@@ -104,7 +105,8 @@ class HttpTrafficOptimizer(
     private val statsSink: TrafficStatsSink,
     private val protectSocket: (Socket) -> Boolean,
     private val resolveAlternateIps: (String) -> List<InetAddress> = { emptyList() },
-    private val upstreamSslSocketFactoryProvider: () -> SSLSocketFactory = { SSLSocketFactory.getDefault() as SSLSocketFactory }
+    private val upstreamSslSocketFactoryProvider: () -> SSLSocketFactory = { SSLSocketFactory.getDefault() as SSLSocketFactory },
+    private val isHostBlocked: (String) -> Boolean = { false }
 ) {
 
     constructor(
@@ -117,7 +119,8 @@ class HttpTrafficOptimizer(
         statsRepository: StatsRepository,
         protectSocket: (Socket) -> Boolean,
         resolveAlternateIps: (String) -> List<InetAddress> = { emptyList() },
-        upstreamSslSocketFactoryProvider: () -> SSLSocketFactory = { SSLSocketFactory.getDefault() as SSLSocketFactory }
+        upstreamSslSocketFactoryProvider: () -> SSLSocketFactory = { SSLSocketFactory.getDefault() as SSLSocketFactory },
+        isHostBlocked: (String) -> Boolean = { false }
     ) : this(
         cloudflareBypassDetector = cloudflareBypassDetector,
         certPinningBypassManager = certPinningBypassManager,
@@ -128,7 +131,8 @@ class HttpTrafficOptimizer(
         statsSink = statsRepository.asTrafficStatsSink(),
         protectSocket = protectSocket,
         resolveAlternateIps = resolveAlternateIps,
-        upstreamSslSocketFactoryProvider = upstreamSslSocketFactoryProvider
+        upstreamSslSocketFactoryProvider = upstreamSslSocketFactoryProvider,
+        isHostBlocked = isHostBlocked
     )
 
     private val headerOptimizer = HeaderOptimizer()
@@ -148,7 +152,7 @@ class HttpTrafficOptimizer(
             val readResult = try {
                 readHttpRequest(clientIn, clientOut)
             } catch (e: Exception) {
-                if (e !is EOFException && requestsProcessed == 0) {
+                if (e !is EOFException && e !is SocketTimeoutException && requestsProcessed == 0) {
                     statsSink.recordEvent(
                         appPackage = appPackage,
                         host = targetHost,
@@ -238,7 +242,44 @@ class HttpTrafficOptimizer(
                 }
             }
 
-            // 2. LocalCDN hit (0 upstream bytes) for OPTIONS, GET, HEAD
+            // 2. HTTP/HTTPS tracker & ad blocking (covers requests even when Private DNS/DoT bypasses UDP/53)
+            if (settings.dnsAdBlockerEnabled && isHostBlocked(hostHeader)) {
+                val cleanPath = path.substringBefore('?').substringBefore('#').lowercase()
+                val (statusLine, contentType) = when {
+                    cleanPath.endsWith(".js") || cleanPath.endsWith(".mjs") ->
+                        "HTTP/1.1 200 OK" to "application/javascript; charset=utf-8"
+                    cleanPath.endsWith(".css") ->
+                        "HTTP/1.1 200 OK" to "text/css; charset=utf-8"
+                    else ->
+                        "HTTP/1.1 204 No Content" to null
+                }
+                val headers = linkedMapOf(
+                    "Access-Control-Allow-Origin" to "*",
+                    "Content-Length" to "0",
+                    "X-PourData-Action" to "tracker-blocked",
+                    "Connection" to clientConnectionHeader
+                )
+                if (contentType != null) {
+                    headers["Content-Type"] = contentType
+                }
+                writeHttpResponse(clientOut, statusLine, headers, ByteArray(0))
+                responseWritten = true
+                statsSink.recordEvent(
+                    appPackage = appPackage,
+                    host = hostHeader,
+                    path = path,
+                    action = "BLOCKED",
+                    reason = "HTTP tracker blocked",
+                    bytesSaved = BLOCKED_TRACKER_ESTIMATED_BYTES,
+                    latencySavedMs = 30L,
+                    trackersDelta = 1L,
+                    requestsDelta = 1L
+                )
+                if (clientWantsClose) break
+                continue
+            }
+
+            // 3. LocalCDN hit (0 upstream bytes) for OPTIONS, GET, HEAD
             if (settings.localCdnEnabled) {
                 if (request.method.equals("OPTIONS", ignoreCase = true) &&
                     localCdnEngine.isKnownCdnHost(hostHeader)
@@ -404,39 +445,19 @@ class HttpTrafficOptimizer(
                 setHeaderCI(outboundHeaders, "Content-Length", request.body.size.toString())
             }
 
-            // 7. Forward upstream (with Happy Eyeballs / alternate IP fallback)
+            // 7. Forward upstream (primary IP first; lazy alternate IP fallback only on connect failure)
             val primaryIp = upstreamIp.ifBlank { targetHost }
-            val primaryIsV6 = primaryIp.contains(':')
-            val alternateIps = resolveAlternateIps(hostHeader)
-                .mapNotNull { it.hostAddress }
-                .filter { it.isNotBlank() && it != primaryIp }
-                .distinct()
-                .let { list ->
-                    if (primaryIsV6) list.sortedBy { if (it.contains(':')) 1 else 0 } else list
-                }
-            val candidateIps = listOf(primaryIp) + alternateIps
-
-            var lastConnectError: Exception? = null
-            for ((idx, candidateIp) in candidateIps.withIndex()) {
-                val candidateSock = Socket()
-                try {
-                    if (!protectSocket(candidateSock)) {
-                        try { candidateSock.close() } catch (_: Exception) {}
-                        lastConnectError = IOException("protectSocket failed for $candidateIp:$targetPort")
-                        continue
-                    }
-                    val timeout = if (idx == 0 && candidateIps.size > 1) FIRST_CONNECT_TIMEOUT_MS else CONNECT_TIMEOUT_MS
-                    candidateSock.connect(InetSocketAddress(candidateIp, targetPort), timeout)
-                    upstreamSocket = candidateSock
-                    break
-                } catch (e: Exception) {
-                    lastConnectError = e
-                    try { candidateSock.close() } catch (_: Exception) {}
-                }
-            }
-            val connectedSocket = upstreamSocket
-                ?: throw (lastConnectError ?: IOException("No reachable upstream IP for $hostHeader:$targetPort"))
-                connectedSocket.soTimeout = READ_TIMEOUT_MS
+            val connectedSocket = connectProtectedUpstream(
+                primaryIp = primaryIp,
+                port = targetPort,
+                fallbackHost = hostHeader,
+                protectSocket = protectSocket,
+                resolveAlternateIps = resolveAlternateIps,
+                firstAttemptTimeoutMs = FIRST_CONNECT_TIMEOUT_MS,
+                connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                readTimeoutMs = READ_TIMEOUT_MS
+            )
+            upstreamSocket = connectedSocket
 
                 val finalSocket: Socket = if (isTls) {
                     val sslSocket = upstreamSslSocketFactoryProvider()
@@ -1285,13 +1306,14 @@ class HttpTrafficOptimizer(
     }
 
     companion object {
-        private const val FIRST_CONNECT_TIMEOUT_MS = 2_000
+        private const val FIRST_CONNECT_TIMEOUT_MS = 3_000
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 20_000
         private const val MAX_HEADER_BYTES = 256 * 1024
         private const val MIN_IMAGE_RECOMPRESS_BYTES = 24 * 1024
         private const val MAX_BUFFER_BODY_BYTES = 512 * 1024
-        private const val STREAM_BUFFER_BYTES = 8192
+        private const val BLOCKED_TRACKER_ESTIMATED_BYTES = 16_384L
+        private const val STREAM_BUFFER_BYTES = 32_768
 
         internal fun parseHostFromHeader(rawHost: String): String {
             val trimmed = rawHost.trim()

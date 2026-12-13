@@ -90,6 +90,10 @@ class BypassAndPinningTest {
         assertFalse(manager.isPinningTlsAlert(0))
 
         assertTrue(manager.isDefaultBypassApp("com.google.android.gms"))
+        assertTrue(manager.isDefaultBypassApp("app.revanced.android.gms"))
+        assertTrue(manager.isDefaultBypassApp("app.morphe.android.apps.youtube.music"))
+        assertTrue(manager.isDefaultBypassApp("com.reddit.frontpage"))
+        assertFalse(manager.isAutoPinRecordingAllowed("org.chromium.chrome", caTrustConfirmed = true))
         assertTrue(manager.shouldBypassTls("com.google.android.gms", "anything.example.com"))
         assertFalse(manager.shouldBypassTls("com.example.app", "api.example.com"))
 

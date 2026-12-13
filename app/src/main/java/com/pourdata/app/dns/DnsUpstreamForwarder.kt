@@ -6,6 +6,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import com.pourdata.app.vpn.createProtectedTcpSocket
 import java.net.Socket
 
 class DnsUpstreamForwarder(
@@ -90,10 +91,7 @@ class DnsUpstreamForwarder(
     private fun queryUpstreamTcp(dnsServer: String, queryBytes: ByteArray): ByteArray? {
         var socket: Socket? = null
         return try {
-            socket = Socket()
-            if (!protectTcpSocket(socket)) {
-                return null
-            }
+            socket = createProtectedTcpSocket(protectTcpSocket) ?: return null
             val address = InetAddress.getByName(dnsServer)
             socket.connect(InetSocketAddress(address, DNS_PORT), timeoutMs)
             socket.soTimeout = timeoutMs

@@ -6,6 +6,7 @@ import com.pourdata.app.cloudflare.CloudflareBypassDetector
 import com.pourdata.app.data.AppSettings
 import com.pourdata.app.data.SettingsRepository
 import com.pourdata.app.data.StatsRepository
+import com.pourdata.app.vpn.connectProtectedUpstream
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -411,6 +412,10 @@ class LocalTlsProxyServer(
                         params.applicationProtocols = arrayOf("http/1.1")
                         sslSocket.sslParameters = params
                     }
+                    try {
+                        sock.soTimeout = HANDSHAKE_TIMEOUT_MS
+                    } catch (_: Exception) {
+                    }
                     sslSocket.startHandshake()
                     try {
                         sock.soTimeout = CLIENT_IDLE_TIMEOUT_MS
@@ -499,52 +504,36 @@ class LocalTlsProxyServer(
         sni: String,
         isPlaintextHttp: Boolean
     ) {
-        val candidates = buildList {
-            add(targetHost)
-            for (alt in resolveAlternateIps(sni)) {
-                val addr = alt.hostAddress ?: continue
-                if (addr != targetHost && !contains(addr)) {
-                    add(addr)
-                }
-            }
-        }
         var upstream: Socket? = null
-        var lastError: Exception? = null
         try {
             client.tcpNoDelay = true
-            for ((idx, candidate) in candidates.withIndex()) {
-                val sock = Socket()
-                try {
-                    sock.tcpNoDelay = true
-                    if (!protectSocket(sock)) {
-                        runCatching { sock.close() }
-                        lastError = IOException("protectSocket failed for $candidate:$targetPort")
-                        continue
-                    }
-                    val timeout = if (idx == 0) FIRST_CONNECT_TIMEOUT_MS else CONNECT_TIMEOUT_MS
-                    sock.connect(InetSocketAddress(candidate, targetPort), timeout)
-                    upstream = sock
-                    break
-                } catch (e: Exception) {
-                    lastError = e
-                    runCatching { sock.close() }
-                }
-            }
-            val connected = upstream
-            if (connected == null) {
+            val connected = try {
+                connectProtectedUpstream(
+                    primaryIp = targetHost,
+                    port = targetPort,
+                    fallbackHost = sni,
+                    protectSocket = protectSocket,
+                    resolveAlternateIps = resolveAlternateIps,
+                    firstAttemptTimeoutMs = FIRST_CONNECT_TIMEOUT_MS,
+                    connectTimeoutMs = CONNECT_TIMEOUT_MS
+                ).also { upstream = it }
+            } catch (e: Exception) {
                 statsSink.recordEvent(
                     appPackage = appPackage,
                     host = sni,
                     action = "PASSTHROUGH_ERROR",
-                    reason = "${lastError?.javaClass?.simpleName ?: "ConnectError"}: ${lastError?.message?.take(120) ?: "All upstream candidates failed"}",
+                    reason = "${e.javaClass.simpleName}: ${e.message?.take(120) ?: "All upstream candidates failed"}",
                     requestsDelta = 1L
                 )
                 if (isPlaintextHttp) {
                     runCatching {
+                        val errBody = "PourData 502 Bad Gateway ($sni): ${e.javaClass.simpleName}: ${e.message?.take(120) ?: "error"}"
+                            .toByteArray(StandardCharsets.UTF_8)
                         clientOut.write(
-                            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            ("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${errBody.size}\r\nConnection: close\r\n\r\n")
                                 .toByteArray(StandardCharsets.ISO_8859_1)
                         )
+                        clientOut.write(errBody)
                         clientOut.flush()
                     }
                 } else {
@@ -561,7 +550,7 @@ class LocalTlsProxyServer(
                 }
 
                 val t1 = Thread {
-                    val buf = ByteArray(8192)
+                    val buf = ByteArray(RELAY_BUFFER_BYTES)
                     try {
                         while (true) {
                             val n = clientIn.read(buf)
@@ -581,7 +570,7 @@ class LocalTlsProxyServer(
                 }
                 t1.start()
 
-                val buf = ByteArray(8192)
+                val buf = ByteArray(RELAY_BUFFER_BYTES)
                 try {
                     while (true) {
                         val n = upIn.read(buf)
@@ -629,8 +618,10 @@ class LocalTlsProxyServer(
 
     companion object {
         private const val PEEK_BUFFER_SIZE = 16384 + 5
-        private const val FIRST_CONNECT_TIMEOUT_MS = 5_000
-        private const val CONNECT_TIMEOUT_MS = 10_000
+        private const val HANDSHAKE_TIMEOUT_MS = 15_000
+        private const val FIRST_CONNECT_TIMEOUT_MS = 3_000
+        private const val CONNECT_TIMEOUT_MS = 8_000
         private const val CLIENT_IDLE_TIMEOUT_MS = 90_000
+        private const val RELAY_BUFFER_BYTES = 32_768
     }
 }

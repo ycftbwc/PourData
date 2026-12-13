@@ -100,7 +100,11 @@ class PourDataContainer(context: Context) {
             statsRepository = statsRepository,
             protectSocket = protectSocket,
             resolveAlternateIps = resolveAlternateIps,
-            upstreamSslSocketFactoryProvider = { caCertificateManager.getUpstreamSslSocketFactory() }
+            upstreamSslSocketFactoryProvider = { caCertificateManager.getUpstreamSslSocketFactory() },
+            isHostBlocked = { host ->
+                settingsRepository.settings.value.dnsAdBlockerEnabled &&
+                    dnsSinkholeEngine.isBlocked(host, blockDoh = false).blocked
+            }
         )
     }
 
@@ -110,6 +114,10 @@ class PourDataContainer(context: Context) {
             dnsSinkholeEngine.loadBlocklist(cachedDomains)
 
             val domainRules = database.domainRuleDao().getAll()
+            val customBlocked = domainRules.filter { !it.isWhitelisted }.map { it.domain }
+            if (customBlocked.isNotEmpty()) {
+                dnsSinkholeEngine.addBlockedDomains(customBlocked)
+            }
             val whitelist = domainRules.filter { it.isWhitelisted }.map { it.domain }
             dnsSinkholeEngine.setWhitelist(whitelist)
 
@@ -119,8 +127,19 @@ class PourDataContainer(context: Context) {
                 .map { it.host }
             cloudflareBypassDetector.preloadBypassHosts(cloudflareHosts)
 
+            val staleBrowserPins = bypassHosts.filter {
+                it.type == "CERT_PINNING" &&
+                    !certPinningBypassManager.isAutoPinRecordingAllowed(it.appPackage, true)
+            }
+            for (stale in staleBrowserPins) {
+                database.bypassHostDao().deleteByKey(stale.key)
+            }
+
             val pinEntries = bypassHosts
-                .filter { it.type == "CERT_PINNING" }
+                .filter {
+                    it.type == "CERT_PINNING" &&
+                        certPinningBypassManager.isAutoPinRecordingAllowed(it.appPackage, true)
+                }
                 .map { PinBypassKey(appPackage = it.appPackage, sniHostname = it.host) }
             certPinningBypassManager.preloadEntries(pinEntries)
 

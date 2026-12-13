@@ -20,9 +20,11 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import org.junit.After
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.math.BigInteger
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -79,6 +81,22 @@ class LocalTlsProxyServerTest {
     fun tearDown() {
         tempDirs.forEach { it.deleteRecursively() }
         tempDirs.clear()
+    }
+
+    private fun readAllWithTrace(inp: InputStream, sink: RecordingStatsSink, label: String): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        try {
+            while (true) {
+                val n = inp.read(buf)
+                if (n == -1) break
+                out.write(buf, 0, n)
+            }
+        } catch (e: Exception) {
+            val partial = String(out.toByteArray(), StandardCharsets.ISO_8859_1)
+            fail("$label failed (${e.javaClass.simpleName}: ${e.message}); partialBytes=${out.size()} partial='${partial.take(300)}' events=${sink.events}")
+        }
+        return String(out.toByteArray(), StandardCharsets.UTF_8)
     }
 
     private fun createTestSslContexts(host: String): Pair<SSLContext, SSLContext> {
@@ -204,7 +222,11 @@ class LocalTlsProxyServerTest {
             }
             sslSocket.soTimeout = 5_000
             sslSocket.use { tls ->
-                tls.startHandshake()
+                try {
+                    tls.startHandshake()
+                } catch (e: Exception) {
+                    fail("TLS handshake failed (${e.javaClass.simpleName}: ${e.message}); events=${statsSink.events}")
+                }
                 val out = tls.getOutputStream()
                 out.write(
                     ("GET /ajax/libs/jquery/3.7.1/jquery.min.js HTTP/1.1\r\n" +
@@ -213,9 +235,8 @@ class LocalTlsProxyServerTest {
                 )
                 out.flush()
 
-                val responseBytes = tls.getInputStream().readBytes()
-                val responseText = String(responseBytes, StandardCharsets.UTF_8)
-                assertTrue("Expected 200 OK, got: $responseText", responseText.startsWith("HTTP/1.1 200 OK"))
+                val responseText = readAllWithTrace(tls.getInputStream(), statsSink, "tls_mitm")
+                assertTrue("Expected 200 OK, got: $responseText events=${statsSink.events}", responseText.startsWith("HTTP/1.1 200 OK"))
                 assertTrue(responseText.contains("X-PourData-Source: local-cdn"))
                 assertTrue(responseText.endsWith("/* jquery ok */"))
             }
@@ -230,25 +251,30 @@ class LocalTlsProxyServerTest {
         tempDirs.add(cacheDir)
         val statsSink = RecordingStatsSink()
         val capturedRequest = AtomicReference("")
+        val serverErr = AtomicReference<String?>(null)
 
         val upstream = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val upstreamPort = upstream.localPort
         val serverThread = thread(start = true) {
-            upstream.accept().use { s ->
-                val inp = s.getInputStream()
-                val buf = ByteArrayOutputStream()
-                while (true) {
-                    val b = inp.read()
-                    if (b == -1) break
-                    buf.write(b)
-                    if (buf.toString(StandardCharsets.ISO_8859_1.name()).endsWith("\r\n\r\n")) break
+            try {
+                upstream.accept().use { s ->
+                    val inp = s.getInputStream()
+                    val buf = ByteArrayOutputStream()
+                    while (true) {
+                        val b = inp.read()
+                        if (b == -1) break
+                        buf.write(b)
+                        if (buf.toString(StandardCharsets.ISO_8859_1.name()).endsWith("\r\n\r\n")) break
+                    }
+                    capturedRequest.set(buf.toString(StandardCharsets.ISO_8859_1.name()))
+                    s.getOutputStream().write(
+                        ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nWORLD")
+                            .toByteArray(StandardCharsets.ISO_8859_1)
+                    )
+                    s.getOutputStream().flush()
                 }
-                capturedRequest.set(buf.toString(StandardCharsets.ISO_8859_1.name()))
-                s.getOutputStream().write(
-                    ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nWORLD")
-                        .toByteArray(StandardCharsets.ISO_8859_1)
-                )
-                s.getOutputStream().flush()
+            } catch (e: Exception) {
+                serverErr.set("${e.javaClass.simpleName}: ${e.message}")
             }
         }
 
@@ -286,12 +312,12 @@ class LocalTlsProxyServerTest {
                         .toByteArray(StandardCharsets.ISO_8859_1)
                 )
                 out.flush()
-                val resp = String(sock.getInputStream().readBytes(), StandardCharsets.ISO_8859_1)
-                assertTrue("Expected 200 OK, got: $resp", resp.startsWith("HTTP/1.1 200 OK"))
+                val resp = readAllWithTrace(sock.getInputStream(), statsSink, "plaintext_http serverErr=${serverErr.get()}")
+                assertTrue("Expected 200 OK, got: $resp events=${statsSink.events}", resp.startsWith("HTTP/1.1 200 OK"))
                 assertTrue(resp.endsWith("WORLD"))
             }
             serverThread.join(2_000)
-            assertTrue(capturedRequest.get().contains("Save-Data: on"))
+            assertTrue("Expected Save-Data in '${capturedRequest.get()}'", capturedRequest.get().contains("Save-Data: on"))
         } finally {
             upstream.close()
             proxy.stop()
@@ -304,24 +330,29 @@ class LocalTlsProxyServerTest {
         tempDirs.add(cacheDir)
         val statsSink = RecordingStatsSink()
         val (serverCtx, _) = createTestSslContexts("bypass.example.com")
+        val serverErr = AtomicReference<String?>(null)
 
         val upstream = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val upstreamPort = upstream.localPort
         val serverThread = thread(start = true) {
-            upstream.accept().use { s ->
-                val inp = s.getInputStream()
-                val buf = ByteArrayOutputStream()
-                while (true) {
-                    val b = inp.read()
-                    if (b == -1) break
-                    buf.write(b)
-                    if (buf.toString(StandardCharsets.ISO_8859_1.name()).endsWith("\r\n\r\n")) break
+            try {
+                upstream.accept().use { s ->
+                    val inp = s.getInputStream()
+                    val buf = ByteArrayOutputStream()
+                    while (true) {
+                        val b = inp.read()
+                        if (b == -1) break
+                        buf.write(b)
+                        if (buf.toString(StandardCharsets.ISO_8859_1.name()).endsWith("\r\n\r\n")) break
+                    }
+                    s.getOutputStream().write(
+                        ("HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nPASSTHROUGH_OK")
+                            .toByteArray(StandardCharsets.ISO_8859_1)
+                    )
+                    s.getOutputStream().flush()
                 }
-                s.getOutputStream().write(
-                    ("HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nPASSTHROUGH_OK")
-                        .toByteArray(StandardCharsets.ISO_8859_1)
-                )
-                s.getOutputStream().flush()
+            } catch (e: Exception) {
+                serverErr.set("${e.javaClass.simpleName}: ${e.message}")
             }
         }
 
@@ -358,8 +389,8 @@ class LocalTlsProxyServerTest {
                         .toByteArray(StandardCharsets.ISO_8859_1)
                 )
                 sock.getOutputStream().flush()
-                val resp = String(sock.getInputStream().readBytes(), StandardCharsets.ISO_8859_1)
-                assertTrue("Expected 200 OK via fallback IP, got: $resp", resp.startsWith("HTTP/1.1 200 OK"))
+                val resp = readAllWithTrace(sock.getInputStream(), statsSink, "passthrough_ok serverErr=${serverErr.get()}")
+                assertTrue("Expected 200 OK via fallback IP, got: $resp events=${statsSink.events}", resp.startsWith("HTTP/1.1 200 OK"))
                 assertTrue(resp.endsWith("PASSTHROUGH_OK"))
             }
             serverThread.join(2_000)
@@ -387,8 +418,8 @@ class LocalTlsProxyServerTest {
                             .toByteArray(StandardCharsets.ISO_8859_1)
                     )
                     sock.getOutputStream().flush()
-                    val resp = String(sock.getInputStream().readBytes(), StandardCharsets.ISO_8859_1)
-                    assertTrue("Expected 502 Bad Gateway, got: $resp", resp.startsWith("HTTP/1.1 502 Bad Gateway"))
+                    val resp = readAllWithTrace(sock.getInputStream(), statsSink, "passthrough_fail")
+                    assertTrue("Expected 502 Bad Gateway, got: $resp events=${statsSink.events}", resp.startsWith("HTTP/1.1 502 Bad Gateway"))
                 }
                 assertTrue(statsSink.events.any { it.first == "PASSTHROUGH_ERROR" })
             } finally {

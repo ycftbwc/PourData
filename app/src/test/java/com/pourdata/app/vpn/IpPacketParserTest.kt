@@ -3,6 +3,7 @@ package com.pourdata.app.vpn
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Test
 import java.net.InetAddress
 
@@ -253,5 +254,114 @@ class IpPacketParserTest {
         assertEquals(1, icmp[40].toInt() and 0xFF) // Type 1
         assertEquals(4, icmp[41].toInt() and 0xFF) // Code 4
         assertEquals(40 + 8 + 52, icmp.size)
+    }
+
+    @Test
+    fun `parseIpv4 rejects fragmented packets but accepts DF packets`() {
+        val src = InetAddress.getByName("10.215.173.1")
+        val dst = InetAddress.getByName("1.1.1.1")
+        val base = IpPacketParser.buildTcpPacket(
+            ipVersion = 4,
+            srcAddress = src,
+            dstAddress = dst,
+            srcPort = 12345,
+            dstPort = 443,
+            seq = 1L,
+            ack = 0L,
+            flags = TCP_SYN,
+            window = 65535
+        )
+
+        // DF flag only (0x4000) must be accepted
+        val dfPkt = base.copyOf()
+        dfPkt[6] = 0x40.toByte()
+        dfPkt[7] = 0x00.toByte()
+        assertNotNull(IpPacketParser.parse(dfPkt, dfPkt.size))
+
+        // MF flag (0x2000) must be rejected
+        val mfPkt = base.copyOf()
+        mfPkt[6] = 0x20.toByte()
+        mfPkt[7] = 0x00.toByte()
+        assertNull(IpPacketParser.parse(mfPkt, mfPkt.size))
+
+        // Non-zero fragment offset (0x0001) must be rejected
+        val offPkt = base.copyOf()
+        offPkt[6] = 0x00.toByte()
+        offPkt[7] = 0x01.toByte()
+        assertNull(IpPacketParser.parse(offPkt, offPkt.size))
+    }
+
+    @Test
+    fun `parseIpv6 skips extension headers and drops real IPv6 fragments`() {
+        val src = InetAddress.getByName("fd00:1:fd00:1:fd00:1:fd00:1").address
+        val dst = InetAddress.getByName("2606:4700:4700::1111").address
+
+        // Build IPv6 + Hop-by-Hop (8 bytes, next=60) + DestOpts (8 bytes, next=17 UDP) + UDP (8 bytes + 4 bytes payload)
+        val payloadLen = 8 + 8 + 12
+        val pkt = ByteArray(40 + payloadLen)
+        pkt[0] = 0x60.toByte()
+        pkt[4] = ((payloadLen ushr 8) and 0xFF).toByte()
+        pkt[5] = (payloadLen and 0xFF).toByte()
+        pkt[6] = 0.toByte() // Hop-by-Hop
+        pkt[7] = 64.toByte()
+        System.arraycopy(src, 0, pkt, 8, 16)
+        System.arraycopy(dst, 0, pkt, 24, 16)
+
+        // Hop-by-Hop at 40..47: next=60, hdrExtLen=0 ((0+1)*8 = 8)
+        pkt[40] = 60.toByte()
+        pkt[41] = 0.toByte()
+        // DestOpts at 48..55: next=17 (UDP), hdrExtLen=0
+        pkt[48] = PROTO_UDP.toByte()
+        pkt[49] = 0.toByte()
+        // UDP at 56..67: srcPort=53000, dstPort=53, len=12
+        pkt[56] = ((53000 ushr 8) and 0xFF).toByte()
+        pkt[57] = (53000 and 0xFF).toByte()
+        pkt[58] = 0.toByte()
+        pkt[59] = 53.toByte()
+        pkt[60] = 0.toByte()
+        pkt[61] = 12.toByte()
+
+        val parsed = IpPacketParser.parse(pkt, pkt.size)
+        assertNotNull(parsed)
+        parsed!!
+        assertEquals(6, parsed.ipVersion)
+        assertEquals(PROTO_UDP, parsed.protocol)
+        assertEquals(53000, parsed.srcPort)
+        assertEquals(53, parsed.dstPort)
+        assertEquals(4, parsed.payloadLength)
+
+        // Now test IPv6 Fragment header (nextHeader=44) with M-flag set -> must return null
+        val fragPkt = ByteArray(40 + 8 + 12)
+        fragPkt[0] = 0x60.toByte()
+        fragPkt[5] = 20.toByte()
+        fragPkt[6] = 44.toByte() // Fragment
+        System.arraycopy(src, 0, fragPkt, 8, 16)
+        System.arraycopy(dst, 0, fragPkt, 24, 16)
+        fragPkt[40] = PROTO_UDP.toByte()
+        fragPkt[42] = 0x00.toByte()
+        fragPkt[43] = 0x01.toByte() // M flag = 1
+        assertNull(IpPacketParser.parse(fragPkt, fragPkt.size))
+    }
+
+    @Test
+    fun `parse extracts TCP WSopt window scale from SYN options`() {
+        val src = InetAddress.getByName("10.215.173.1")
+        val dst = InetAddress.getByName("93.184.216.34")
+        val syn = IpPacketParser.buildTcpPacket(
+            ipVersion = 4,
+            srcAddress = src,
+            dstAddress = dst,
+            srcPort = 50000,
+            dstPort = 443,
+            seq = 100L,
+            ack = 0L,
+            flags = TCP_SYN,
+            window = 65535,
+            mss = 1360,
+            windowScale = 7
+        )
+        val parsed = IpPacketParser.parse(syn, syn.size)
+        assertNotNull(parsed)
+        assertEquals(7, parsed!!.tcpWindowScale)
     }
 }

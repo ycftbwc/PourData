@@ -80,6 +80,12 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
     private val _caCertInstalled = MutableStateFlow(false)
     val caCertInstalled: StateFlow<Boolean> = _caCertInstalled.asStateFlow()
 
+    private val _userCaInstalled = MutableStateFlow(false)
+    val userCaInstalled: StateFlow<Boolean> = _userCaInstalled.asStateFlow()
+
+    private val _systemCaInstalled = MutableStateFlow(false)
+    val systemCaInstalled: StateFlow<Boolean> = _systemCaInstalled.asStateFlow()
+
     private val _caFingerprint = MutableStateFlow("")
     val caFingerprint: StateFlow<String> = _caFingerprint.asStateFlow()
 
@@ -198,7 +204,18 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshCaStatus() {
         viewModelScope.launch(Dispatchers.IO) {
-            _caCertInstalled.value = container.caCertificateManager.isUserCaInstalled()
+            val userInstalled = container.caCertificateManager.isUserCaInstalled()
+            val cert = container.caCertificateManager.getRootCaCertificate()
+            val shouldCheckSystem = _rootAvailable.value == true ||
+                container.settingsRepository.settings.value.rootCaAutoInstallEnabled
+            val systemInstalled = if (shouldCheckSystem) {
+                RootCaInstaller.isInstalledInZygote(cert)
+            } else {
+                false
+            }
+            _userCaInstalled.value = userInstalled
+            _systemCaInstalled.value = systemInstalled
+            _caCertInstalled.value = userInstalled || systemInstalled
             _caFingerprint.value = container.caCertificateManager.getRootCaFingerprintSha256()
         }
         refreshPrivateDnsStatus()
@@ -234,7 +251,11 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _rootCheckInProgress.value = true
             try {
-                _rootAvailable.value = RootCaInstaller.isRootAvailable()
+                val available = RootCaInstaller.isRootAvailable()
+                _rootAvailable.value = available
+                if (available) {
+                    refreshCaStatus()
+                }
             } finally {
                 _rootCheckInProgress.value = false
             }
@@ -252,7 +273,14 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
                 val result = RootCaInstaller.install(getApplication(), cert, pem)
                 _rootInstallResult.value = result
                 if (result.success) {
-                    container.settingsRepository.update { it.copy(rootCaAutoInstallEnabled = true) }
+                    container.settingsRepository.update {
+                        it.copy(
+                            rootCaAutoInstallEnabled = true,
+                            caCertInstalledConfirmed = true
+                        )
+                    }
+                    _systemCaInstalled.value = true
+                    _caCertInstalled.value = true
                     refreshCaStatus()
                 }
             } catch (e: Exception) {

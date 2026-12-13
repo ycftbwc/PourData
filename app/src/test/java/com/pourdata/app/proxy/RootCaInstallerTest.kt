@@ -1,6 +1,7 @@
 package com.pourdata.app.proxy
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.security.cert.CertificateFactory
@@ -41,5 +42,36 @@ class RootCaInstallerTest {
 
         assertEquals("5d03d168.0", RootCaInstaller.subjectHashOldFilename(cert))
         assertEquals("5d03d168.0", RootCaInstaller.subjectHashOldFilename(cert.subjectX500Principal.encoded))
+    }
+
+    @Test
+    fun buildProbeContextSnippet_probesLiveSelinuxContextWithApi34Fallback() {
+        val snippet = RootCaInstaller.buildProbeContextSnippet()
+        assertTrue(snippet.contains("ls -Z"))
+        assertTrue(snippet.contains("ls -Zd"))
+        assertTrue(snippet.contains("u:object_r:system_security_cacerts_file:s0"))
+        assertTrue(snippet.contains("u:object_r:system_file:s0"))
+        assertTrue(snippet.contains("ro.build.version.sdk"))
+    }
+
+    @Test
+    fun buildInstallScript_includesTombstoneCleanupSafetyGuardAndZygoteInjection() {
+        val script = RootCaInstaller.buildInstallScript("/data/user/0/com.pourdata.app/cache/ca.pem", "5d03d168.0")
+        assertTrue(script.contains("HASH_BASE='5d03d168'"))
+        assertTrue(script.contains("rm -f /data/misc/user/*/cacerts-removed/\${HASH_BASE}.*"))
+        assertTrue(script.contains("-le ${RootCaInstaller.MIN_CA_COUNT_GUARD}"))
+        assertTrue(script.contains("trap cleanup EXIT"))
+        assertTrue(script.contains("mount --bind \"\${APEX_DIR}\" \"\${BIND_DIR}\"") || script.contains("mount --bind \"\$APEX_DIR\" \"\$BIND_DIR\""))
+        assertTrue(script.contains("zygote zygote64 webview_zygote usap32 usap64"))
+        assertTrue(script.contains("nsenter --mount="))
+    }
+
+    @Test
+    fun buildVerifyZygoteScript_checksAllZygotesAndTombstones() {
+        val script = RootCaInstaller.buildVerifyZygoteScript("5d03d168.0")
+        assertTrue(script.contains("HASH_BASE='5d03d168'"))
+        assertTrue(script.contains("/data/misc/user/*/cacerts-removed/\${HASH_BASE}.*"))
+        assertTrue(script.contains("for _zname in zygote zygote64 webview_zygote"))
+        assertTrue(script.contains("VERIFIED:\$HASH_NAME"))
     }
 }

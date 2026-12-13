@@ -17,10 +17,21 @@ class CertPinningBypassManager(
             alertDescription == ALERT_UNKNOWN_CA
     }
 
+    fun isAutoPinRecordingAllowed(appPackage: String, caTrustConfirmed: Boolean): Boolean {
+        if (!caTrustConfirmed) return false
+        val normalizedPkg = appPackage.trim().lowercase(Locale.ROOT)
+        if (normalizedPkg.isEmpty() || normalizedPkg == "unknown" || normalizedPkg == "*") {
+            return false
+        }
+        return !BROWSER_PACKAGES.contains(normalizedPkg)
+    }
+
     fun recordPinningFailure(appPackage: String, sniHostname: String, reason: String) {
         val normalizedPkg = appPackage.trim().lowercase(Locale.ROOT)
         val normalizedHost = sniHostname.trim().lowercase(Locale.ROOT)
-        if (normalizedPkg.isEmpty() || normalizedHost.isEmpty()) return
+        if (normalizedPkg.isEmpty() || normalizedPkg == "unknown" || normalizedPkg == "*" || normalizedHost.isEmpty()) {
+            return
+        }
 
         val key = PinBypassKey(normalizedPkg, normalizedHost)
         if (detectedPins.add(key)) {
@@ -100,6 +111,28 @@ class CertPinningBypassManager(
         const val ALERT_BAD_CERTIFICATE = 42
         const val ALERT_CERTIFICATE_UNKNOWN = 46
         const val ALERT_UNKNOWN_CA = 48
+
+        val BROWSER_PACKAGES: Set<String> = setOf(
+            "com.android.chrome",
+            "com.chrome.beta",
+            "com.chrome.dev",
+            "com.chrome.canary",
+            "org.mozilla.firefox",
+            "org.mozilla.firefox_beta",
+            "org.mozilla.fenix",
+            "com.brave.browser",
+            "com.microsoft.emmx",
+            "com.opera.browser",
+            "com.opera.mini.native",
+            "com.vivaldi.browser",
+            "com.kiwibrowser.browser",
+            "com.duckduckgo.mobile.android",
+            "com.sec.android.app.sbrowser",
+            "org.cromite.cromite",
+            "org.bromite.bromite",
+            "com.google.android.webview",
+            "com.android.webview"
+        )
 
         val DEFAULT_BYPASS_PACKAGES: Set<String> = setOf(
             "com.google.android.gms",

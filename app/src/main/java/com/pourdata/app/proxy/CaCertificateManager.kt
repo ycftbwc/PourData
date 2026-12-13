@@ -22,6 +22,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.math.BigInteger
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.KeyStore
@@ -234,7 +236,7 @@ class CaCertificateManager(private val context: Context) {
             val notAfter = Date(now + 90L * 24L * 60L * 60L * 1000L)
             val serial = BigInteger(127, random).add(BigInteger.ONE)
 
-            val cleanHost = hostname.trim().removePrefix("[").removeSuffix("]")
+            val cleanHost = normalizeSanHost(hostname)
             val issuer = X500Name.getInstance(caCert.subjectX500Principal.encoded)
             val subject = X500NameBuilder(BCStyle.INSTANCE)
                 .addRDN(BCStyle.CN, cleanHost.take(64))
@@ -289,13 +291,6 @@ class CaCertificateManager(private val context: Context) {
         }
     }
 
-    private fun isIpLiteral(host: String): Boolean {
-        val h = host.trim().removePrefix("[").removeSuffix("]")
-        val ipv4Regex = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
-        if (ipv4Regex.matches(h)) return true
-        return h.contains(':') && h.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
-    }
-
     private fun generateRsaKeyPair(bits: Int): KeyPair {
         val gen = KeyPairGenerator.getInstance("RSA")
         gen.initialize(bits, random)
@@ -309,5 +304,29 @@ class CaCertificateManager(private val context: Context) {
         private val CA_PASSWORD = "pourdata_ca_password".toCharArray()
         private val LEAF_PASSWORD = "pourdata_leaf".toCharArray()
         private const val MAX_LEAF_CACHE_SIZE = 128
+
+        internal fun normalizeSanHost(hostname: String): String {
+            return hostname.trim().removePrefix("[").removeSuffix("]").trimEnd('.')
+        }
+
+        internal fun isIpLiteral(host: String): Boolean {
+            val h = host.trim().removePrefix("[").removeSuffix("]")
+            if (h.isEmpty()) return false
+            val parts = h.split('.')
+            if (parts.size == 4 && parts.all { part ->
+                    part.isNotEmpty() && part.all { it.isDigit() } && (part.toIntOrNull() in 0..255)
+                }
+            ) {
+                return true
+            }
+            if (!h.contains(':') || !h.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+                return false
+            }
+            return try {
+                InetAddress.getByName(h) is Inet6Address
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 }

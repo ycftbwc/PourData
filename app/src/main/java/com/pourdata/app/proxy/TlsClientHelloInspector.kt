@@ -153,6 +153,15 @@ object TlsClientHelloInspector {
         return port in NON_HTTP_PORTS
     }
 
+    /**
+     * Returns true when the client advertised ALPN protocols and NONE of them is "http/1.1"
+     * (e.g. "h2"-only, gRPC, or custom binary protocols) so MITM must be skipped.
+     */
+    fun shouldBypassAlpn(alpnProtocols: List<String>): Boolean {
+        return alpnProtocols.isNotEmpty() &&
+            alpnProtocols.none { it.equals("http/1.1", ignoreCase = true) }
+    }
+
     private fun readUint16(data: ByteArray, offset: Int): Int {
         return ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
     }

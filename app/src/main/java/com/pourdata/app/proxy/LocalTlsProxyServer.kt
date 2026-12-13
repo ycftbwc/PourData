@@ -33,7 +33,8 @@ class LocalTlsProxyServer(
     private val httpTrafficOptimizer: HttpTrafficOptimizer,
     private val settingsRepository: SettingsRepository,
     private val statsRepository: StatsRepository,
-    private val protectSocket: (Socket) -> Boolean
+    private val protectSocket: (Socket) -> Boolean,
+    private val isSystemCaVerified: () -> Boolean = { false }
 ) {
     data class ConnectionMeta(
         val targetHost: String,
@@ -180,8 +181,7 @@ class LocalTlsProxyServer(
             val sni = helloInfo.sniHostname ?: targetHost
             val settings = settingsRepository.settings.value
 
-            val isNonHttpAlpn = helloInfo.alpnProtocols.isNotEmpty() &&
-                helloInfo.alpnProtocols.none { it.startsWith("http/", ignoreCase = true) || it == "h2" }
+            val isNonHttpAlpn = TlsClientHelloInspector.shouldBypassAlpn(helloInfo.alpnProtocols)
             val missingSniInTls = helloInfo.isTls && helloInfo.sniHostname.isNullOrBlank()
 
             val shouldBypass = !settings.deepOptimizationEnabled ||
@@ -327,7 +327,10 @@ class LocalTlsProxyServer(
                     upstreamIp = targetHost
                 )
             } catch (e: SSLHandshakeException) {
-                if (settings.autoBypassCertPinning) {
+                val caTrustConfirmed = isSystemCaVerified() || settings.caCertInstalledConfirmed
+                if (settings.autoBypassCertPinning &&
+                    certPinningBypassManager.isAutoPinRecordingAllowed(appPackage, caTrustConfirmed)
+                ) {
                     val reason = e.message ?: "SSLHandshakeException"
                     certPinningBypassManager.recordPinningFailure(appPackage, sni, reason)
                     statsRepository.recordBypassHost(
@@ -339,7 +342,12 @@ class LocalTlsProxyServer(
                 }
             } catch (e: Exception) {
                 val isPinningError = e is SSLException || e is EOFException || e is SocketException
-                if (settings.autoBypassCertPinning && requestsCompleted == 0 && isPinningError) {
+                val caTrustConfirmed = isSystemCaVerified() || settings.caCertInstalledConfirmed
+                if (settings.autoBypassCertPinning &&
+                    requestsCompleted == 0 &&
+                    isPinningError &&
+                    certPinningBypassManager.isAutoPinRecordingAllowed(appPackage, caTrustConfirmed)
+                ) {
                     val reason = e.message ?: e::class.java.simpleName
                     certPinningBypassManager.recordPinningFailure(appPackage, sni, reason)
                     statsRepository.recordBypassHost(

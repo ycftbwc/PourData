@@ -29,7 +29,8 @@ data class IpPacketInfo(
     val tcpSeq: Long = 0L,
     val tcpAck: Long = 0L,
     val tcpFlags: Int = 0,
-    val tcpWindow: Int = 0
+    val tcpWindow: Int = 0,
+    val tcpWindowScale: Int = 0
 )
 
 object IpPacketParser {
@@ -55,6 +56,10 @@ object IpPacketParser {
         if (totalLenField < ihl) return null
         val effectiveLength = minOf(totalLenField, length)
 
+        // Reject fragmented IPv4 packets (MF flag 0x2000 or non-zero fragment offset 0x1FFF)
+        val flagsAndOffset = readUInt16(packet, 6)
+        if ((flagsAndOffset and 0x3FFF) != 0) return null
+
         val protocol = packet[9].toInt() and 0xFF
         val srcAddress = InetAddress.getByAddress(packet.copyOfRange(12, 16))
         val dstAddress = InetAddress.getByAddress(packet.copyOfRange(16, 20))
@@ -73,19 +78,48 @@ object IpPacketParser {
     private fun parseIpv6(packet: ByteArray, length: Int): IpPacketInfo? {
         if (length < 40) return null
 
-        val headerLength = 40
+        val baseHeaderLength = 40
         val payloadLenField = readUInt16(packet, 4)
-        val effectiveLength = minOf(headerLength + payloadLenField, length)
-        if (effectiveLength < headerLength) return null
+        val effectiveLength = minOf(baseHeaderLength + payloadLenField, length)
+        if (effectiveLength < baseHeaderLength) return null
 
-        val protocol = packet[6].toInt() and 0xFF
+        var nextHeader = packet[6].toInt() and 0xFF
         val srcAddress = InetAddress.getByAddress(packet.copyOfRange(8, 24))
         val dstAddress = InetAddress.getByAddress(packet.copyOfRange(24, 40))
 
+        var offset = baseHeaderLength
+        var extCount = 0
+        while (extCount < 8) {
+            when (nextHeader) {
+                0, 43, 60 -> {
+                    // Hop-by-Hop (0), Routing (43), Destination Options (60)
+                    if (offset + 2 > effectiveLength) return null
+                    val hdrNext = packet[offset].toInt() and 0xFF
+                    val hdrExtLen = ((packet[offset + 1].toInt() and 0xFF) + 1) * 8
+                    if (offset + hdrExtLen > effectiveLength) return null
+                    offset += hdrExtLen
+                    nextHeader = hdrNext
+                    extCount++
+                }
+                44 -> {
+                    // Fragment Header (fixed 8 bytes)
+                    if (offset + 8 > effectiveLength) return null
+                    val hdrNext = packet[offset].toInt() and 0xFF
+                    val fragOffAndM = readUInt16(packet, offset + 2)
+                    // Drop real IPv6 fragments (non-zero Fragment Offset 0xFFF8 or More Fragments M=0x0001)
+                    if ((fragOffAndM and 0xFFF9) != 0) return null
+                    offset += 8
+                    nextHeader = hdrNext
+                    extCount++
+                }
+                else -> break
+            }
+        }
+
         return parseTransport(
             ipVersion = 6,
-            protocol = protocol,
-            headerLength = headerLength,
+            protocol = nextHeader,
+            headerLength = offset,
             effectiveLength = effectiveLength,
             srcAddress = srcAddress,
             dstAddress = dstAddress,
@@ -114,6 +148,11 @@ object IpPacketParser {
                 val tcpWindow = readUInt16(packet, headerLength + 14)
                 if (dataOffset < 20 || headerLength + dataOffset > effectiveLength) return null
                 val payloadOffset = headerLength + dataOffset
+                val tcpWindowScale = if ((tcpFlags and TCP_SYN) != 0 && dataOffset > 20) {
+                    parseTcpWindowScale(packet, headerLength + 20, payloadOffset)
+                } else {
+                    0
+                }
                 IpPacketInfo(
                     ipVersion = ipVersion,
                     protocol = protocol,
@@ -128,7 +167,8 @@ object IpPacketParser {
                     tcpSeq = tcpSeq,
                     tcpAck = tcpAck,
                     tcpFlags = tcpFlags,
-                    tcpWindow = tcpWindow
+                    tcpWindow = tcpWindow,
+                    tcpWindowScale = tcpWindowScale
                 )
             }
 
@@ -168,6 +208,27 @@ object IpPacketParser {
         }
     }
 
+    fun parseTcpWindowScale(packet: ByteArray, optionsOffset: Int, optionsEnd: Int): Int {
+        var pos = optionsOffset
+        val limit = minOf(optionsEnd, packet.size)
+        while (pos < limit) {
+            when (val kind = packet[pos].toInt() and 0xFF) {
+                0 -> break // End of Option List
+                1 -> pos += 1 // NOP
+                else -> {
+                    if (pos + 1 >= limit) break
+                    val optLen = packet[pos + 1].toInt() and 0xFF
+                    if (optLen < 2 || pos + optLen > limit) break
+                    if (kind == 3 && optLen == 3) {
+                        return (packet[pos + 2].toInt() and 0xFF).coerceIn(0, 14)
+                    }
+                    pos += optLen
+                }
+            }
+        }
+        return 0
+    }
+
     fun buildTcpPacket(
         ipVersion: Int,
         srcAddress: InetAddress,
@@ -179,9 +240,11 @@ object IpPacketParser {
         flags: Int,
         window: Int,
         payload: ByteArray = ByteArray(0),
-        mss: Int? = null
+        mss: Int? = null,
+        windowScale: Int? = null
     ): ByteArray {
-        val tcpHeaderLen = if (mss != null) 24 else 20
+        val optionsLen = (if (mss != null) 4 else 0) + (if (windowScale != null) 4 else 0)
+        val tcpHeaderLen = 20 + optionsLen
         val dataOffsetWords = tcpHeaderLen / 4
         val tcpTotalLen = tcpHeaderLen + payload.size
         val srcBytes = srcAddress.address
@@ -211,6 +274,7 @@ object IpPacketParser {
                 flags = flags,
                 window = window,
                 mss = mss,
+                windowScale = windowScale,
                 payload = payload
             )
 
@@ -244,6 +308,7 @@ object IpPacketParser {
                 flags = flags,
                 window = window,
                 mss = mss,
+                windowScale = windowScale,
                 payload = payload
             )
 
@@ -264,6 +329,7 @@ object IpPacketParser {
         flags: Int,
         window: Int,
         mss: Int?,
+        windowScale: Int?,
         payload: ByteArray
     ) {
         writeUInt16(out, tcpOffset, srcPort)
@@ -274,10 +340,18 @@ object IpPacketParser {
         out[tcpOffset + 13] = (flags and 0xFF).toByte()
         writeUInt16(out, tcpOffset + 14, window and 0xFFFF)
         // Checksum at +16 and Urgent pointer at +18 left as 0
+        var optPos = tcpOffset + 20
         if (mss != null) {
-            out[tcpOffset + 20] = 0x02.toByte()
-            out[tcpOffset + 21] = 0x04.toByte()
-            writeUInt16(out, tcpOffset + 22, mss)
+            out[optPos] = 0x02.toByte()
+            out[optPos + 1] = 0x04.toByte()
+            writeUInt16(out, optPos + 2, mss)
+            optPos += 4
+        }
+        if (windowScale != null) {
+            out[optPos] = 0x01.toByte() // NOP for 4-byte alignment
+            out[optPos + 1] = 0x03.toByte() // Window Scale kind
+            out[optPos + 2] = 0x03.toByte() // Length
+            out[optPos + 3] = windowScale.coerceIn(0, 14).toByte()
         }
         if (payload.isNotEmpty()) {
             val payloadOffset = tcpOffset + dataOffsetWords * 4

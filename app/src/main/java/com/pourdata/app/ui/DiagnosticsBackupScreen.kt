@@ -64,6 +64,8 @@ fun DiagnosticsBackupScreen(
     onOpenSecuritySettings: () -> Unit
 ) {
     val caCertInstalled by viewModel.caCertInstalled.collectAsState()
+    val userCaInstalled by viewModel.userCaInstalled.collectAsState()
+    val systemCaInstalled by viewModel.systemCaInstalled.collectAsState()
     val caFingerprint by viewModel.caFingerprint.collectAsState()
     val caExportFeedback by viewModel.caExportFeedback.collectAsState()
     val rootAvailable by viewModel.rootAvailable.collectAsState()
@@ -123,10 +125,10 @@ fun DiagnosticsBackupScreen(
         Card(
             shape = RoundedCornerShape(18.dp),
             colors = CardDefaults.cardColors(
-                containerColor = if (caCertInstalled) {
-                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
-                } else {
-                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
+                containerColor = when {
+                    systemCaInstalled -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                    userCaInstalled -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+                    else -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
                 }
             ),
             modifier = Modifier.fillMaxWidth()
@@ -140,21 +142,35 @@ fun DiagnosticsBackupScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(
-                        imageVector = if (caCertInstalled) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                        imageVector = if (systemCaInstalled || userCaInstalled) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
                         contentDescription = null,
-                        tint = if (caCertInstalled) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error,
+                        tint = if (systemCaInstalled) {
+                            Color(0xFF2E7D32)
+                        } else if (userCaInstalled) {
+                            Color(0xFFE65100)
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
                         modifier = Modifier.size(22.dp)
                     )
                     Text(
-                        text = if (caCertInstalled) {
-                            "Root CA Certificate: Installed"
-                        } else {
-                            "Root CA Certificate: Not Installed"
+                        text = when {
+                            systemCaInstalled -> "Root CA: System Trust Active"
+                            userCaInstalled -> "Root CA: User Store Only"
+                            else -> "Root CA: Not Installed"
                         },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
                 }
+
+                Text(
+                    text = "System / Zygote CA: ${if (systemCaInstalled) "Installed (trusted by browsers & apps)" else "Not installed"}\n" +
+                        "User CA (AndroidCAStore): ${if (userCaInstalled) "Installed (limited to user-CA apps)" else "Not installed"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
 
                 Text(
                     text = "SHA-256: $caFingerprint",

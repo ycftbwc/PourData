@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.PortUnreachableException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -88,17 +89,21 @@ class UdpRelayManager(
         session.writerJob = scope.launch(Dispatchers.IO) {
             try {
                 for (payload in session.outboundChannel) {
+                    if (socket.isClosed) break
                     val datagram = DatagramPacket(
                         payload,
                         payload.size,
                         templatePacket.dstAddress,
                         templatePacket.dstPort
                     )
-                    socket.send(datagram)
-                }
-            } catch (_: IOException) {
-                if (sessions.remove(key, session)) {
-                    closeSession(session)
+                    try {
+                        socket.send(datagram)
+                    } catch (_: PortUnreachableException) {
+                        // Transient ICMP unreachable; keep NAT socket & ephemeral source port alive
+                    } catch (_: IOException) {
+                        if (socket.isClosed) break
+                        // Transient ENOBUFS / network hiccup; keep socket alive
+                    }
                 }
             } catch (_: SecurityException) {
                 if (sessions.remove(key, session)) {
@@ -109,10 +114,23 @@ class UdpRelayManager(
 
         session.readerJob = scope.launch(Dispatchers.IO) {
             val buffer = ByteArray(MAX_UDP_PAYLOAD)
+            var consecutiveErrors = 0
             try {
                 while (isActive && !socket.isClosed) {
                     val responseDatagram = DatagramPacket(buffer, buffer.size)
-                    socket.receive(responseDatagram)
+                    try {
+                        socket.receive(responseDatagram)
+                        consecutiveErrors = 0
+                    } catch (_: PortUnreachableException) {
+                        // Transient ICMP unreachable; keep socket alive
+                        continue
+                    } catch (_: IOException) {
+                        if (!isActive || socket.isClosed) break
+                        consecutiveErrors++
+                        if (consecutiveErrors >= MAX_CONSECUTIVE_IO_ERRORS) break
+                        delay(10L)
+                        continue
+                    }
                     session.lastActivityMs.set(System.currentTimeMillis())
                     val responsePayload = buffer.copyOf(responseDatagram.length)
                     val tunPacket = IpPacketParser.buildUdpResponsePacket(
@@ -121,7 +139,6 @@ class UdpRelayManager(
                     )
                     writeTunPacket(tunPacket)
                 }
-            } catch (_: IOException) {
             } finally {
                 if (sessions.remove(key, session)) {
                     closeSession(session)
@@ -170,7 +187,8 @@ class UdpRelayManager(
     }
 
     companion object {
-        private const val MAX_UDP_PAYLOAD = 65507
+        private const val MAX_UDP_PAYLOAD = 9940
+        private const val MAX_CONSECUTIVE_IO_ERRORS = 16
         private const val REAPER_INTERVAL_MS = 10_000L
         private const val IDLE_TIMEOUT_MS = 120_000L
     }

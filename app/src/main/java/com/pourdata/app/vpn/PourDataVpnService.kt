@@ -1,14 +1,17 @@
 package com.pourdata.app.vpn
 
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import com.pourdata.app.PourDataApplication
 import com.pourdata.app.data.AppRuleEntity
+import com.pourdata.app.data.AppSettings
 import com.pourdata.app.dns.DnsPacket
 import com.pourdata.app.dns.DnsUpstreamForwarder
 import com.pourdata.app.proxy.LocalTlsProxyServer
@@ -26,6 +29,7 @@ import kotlinx.coroutines.runBlocking
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.Inet6Address
 import java.util.concurrent.ConcurrentHashMap
 
 class PourDataVpnService : VpnService() {
@@ -42,11 +46,28 @@ class PourDataVpnService : VpnService() {
     private var tcpRelayManager: TcpRelayManager? = null
     private var udpRelayManager: UdpRelayManager? = null
 
+    private data class UdpFlowKey(
+        val srcIp: String,
+        val srcPort: Int,
+        val dstIp: String,
+        val dstPort: Int
+    )
+
+    private data class UdpFlowDecision(
+        val appPackage: String,
+        val isMitmBypass: Boolean,
+        @Volatile var lastSeenMs: Long
+    )
+
     private val appRulesCache = ConcurrentHashMap<String, AppRuleEntity>()
+    private val udpFlowCache = ConcurrentHashMap<UdpFlowKey, UdpFlowDecision>()
     private val writeLock = Any()
 
     @Volatile
     private var isPaused: Boolean = false
+
+    @Volatile
+    private var isSystemCaVerified: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -134,15 +155,26 @@ class PourDataVpnService : VpnService() {
             }
         }
 
+        val hasIpv6 = hasActiveIpv6Connectivity()
         val builder = Builder()
             .setSession("PourData")
-            .setMtu(1500)
-            .addAddress("10.215.173.1", 32)
-            .addAddress("fd00:1:fd00:1:fd00:1:fd00:1", 128)
-            .addRoute("0.0.0.0", 0)
-            .addRoute("::", 0)
-            .addDnsServer("10.215.173.2")
-            .addDnsServer("fd00:1:fd00:1:fd00:1:fd00:2")
+            .setMtu(VPN_MTU)
+            .addAddress(VIRTUAL_IPV4_ADDR, 32)
+            .addRoute("0.0.0.0", 1)
+            .addRoute("128.0.0.0", 1)
+            .addDnsServer(VIRTUAL_DNS_IPV4)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+
+        if (hasIpv6) {
+            builder
+                .addAddress(VIRTUAL_IPV6_ADDR, 128)
+                .addRoute("2000::", 3)
+                .addRoute("fc00::", 7)
+                .addDnsServer(VIRTUAL_DNS_IPV6)
+        }
 
         // Prevent routing loops by excluding PourData itself
         try {
@@ -174,7 +206,8 @@ class PourDataVpnService : VpnService() {
             cloudflareBypassDetector = container.cloudflareBypassDetector,
             certPinningBypassManager = container.certPinningBypassManager,
             httpTrafficOptimizer = container.createHttpTrafficOptimizer { socket -> protect(socket) },
-            protectSocket = { socket -> protect(socket) }
+            protectSocket = { socket -> protect(socket) },
+            isSystemCaVerified = { isSystemCaVerified }
         )
         proxy.start()
         localProxyServer = proxy
@@ -193,13 +226,16 @@ class PourDataVpnService : VpnService() {
         startPacketLoop()
         startNotificationUpdater()
 
-        if (settings.deepOptimizationEnabled && settings.rootCaAutoInstallEnabled) {
+        if (settings.deepOptimizationEnabled) {
             serviceScope.launch(Dispatchers.IO) {
                 try {
                     val cert = container.caCertificateManager.getRootCaCertificate()
-                    if (!RootCaInstaller.isInstalledInZygote(cert)) {
+                    val alreadyInZygote = RootCaInstaller.isInstalledInZygote(cert)
+                    isSystemCaVerified = alreadyInZygote
+                    if (!alreadyInZygote && settings.rootCaAutoInstallEnabled) {
                         val pem = container.caCertificateManager.getRootCaPemString()
-                        RootCaInstaller.install(this@PourDataVpnService, cert, pem)
+                        val res = RootCaInstaller.install(this@PourDataVpnService, cert, pem)
+                        isSystemCaVerified = res.success
                     }
                 } catch (_: Exception) {
                 }
@@ -214,7 +250,7 @@ class PourDataVpnService : VpnService() {
         val output = FileOutputStream(tunFd.fileDescriptor)
 
         val forwarder = DnsUpstreamForwarder(
-            primaryDns = container.settingsRepository.settings.value.upstreamDns.ifBlank { "1.1.1.1" },
+            primaryDnsProvider = { container.settingsRepository.settings.value.upstreamDns.ifBlank { "1.1.1.1" } },
             fallbackDns = "8.8.8.8",
             protectSocket = { socket -> protect(socket) },
             protectTcpSocket = { socket -> protect(socket) }
@@ -222,6 +258,7 @@ class PourDataVpnService : VpnService() {
 
         tcpRelayManager?.closeAll()
         udpRelayManager?.closeAll()
+        udpFlowCache.clear()
         val tcpRelay = TcpRelayManager(
             scope = serviceScope,
             protectSocket = { socket -> protect(socket) },
@@ -236,6 +273,15 @@ class PourDataVpnService : VpnService() {
                     container.settingsRepository.settings.value.deepOptimizationEnabled &&
                     !mitmBypass &&
                     (port == PORT_HTTP || port == PORT_HTTPS)
+            },
+            handleTcpDnsQuery = { queryBytes, appPkg ->
+                processDnsQuery(
+                    dnsPayload = queryBytes,
+                    appPackage = appPkg,
+                    settings = container.settingsRepository.settings.value,
+                    forwarder = forwarder,
+                    preferTcp = true
+                )
             }
         )
         val udpRelay = UdpRelayManager(
@@ -248,7 +294,7 @@ class PourDataVpnService : VpnService() {
 
         packetLoopJob?.cancel()
         packetLoopJob = serviceScope.launch {
-            val buffer = ByteArray(32767)
+            val buffer = ByteArray(VPN_MTU)
             while (isActive) {
                 val length = try {
                     input.read(buffer)
@@ -258,13 +304,49 @@ class PourDataVpnService : VpnService() {
                 if (length <= 0) continue
 
                 val packetInfo = IpPacketParser.parse(buffer, length) ?: continue
-                val appPackage = appUidResolver.resolvePackageName(
-                    protocol = packetInfo.protocol,
-                    srcAddress = packetInfo.srcAddress,
-                    srcPort = packetInfo.srcPort,
-                    dstAddress = packetInfo.dstAddress,
-                    dstPort = packetInfo.dstPort
-                )
+                val settings = container.settingsRepository.settings.value
+
+                // For UDP packets, resolve UID & MITM bypass decision once per 5-tuple and cache it
+                // so intermittent AppUidResolver misses never flip a bypassed QUIC session mid-stream.
+                var cachedUdpDecision: UdpFlowDecision? = null
+                val appPackage: String = if (packetInfo.protocol == PROTO_UDP) {
+                    val srcIp = packetInfo.srcAddress.hostAddress ?: ""
+                    val dstIp = packetInfo.dstAddress.hostAddress ?: ""
+                    val flowKey = UdpFlowKey(srcIp, packetInfo.srcPort, dstIp, packetInfo.dstPort)
+                    val now = System.currentTimeMillis()
+                    val existing = udpFlowCache[flowKey]
+                    if (existing != null && now - existing.lastSeenMs <= UDP_FLOW_CACHE_TTL_MS) {
+                        existing.lastSeenMs = now
+                        cachedUdpDecision = existing
+                        existing.appPackage
+                    } else {
+                        val resolvedPkg = appUidResolver.resolvePackageName(
+                            protocol = packetInfo.protocol,
+                            srcAddress = packetInfo.srcAddress,
+                            srcPort = packetInfo.srcPort,
+                            dstAddress = packetInfo.dstAddress,
+                            dstPort = packetInfo.dstPort
+                        )
+                        val rule = appRulesCache[resolvedPkg]
+                        val bypass = (rule?.mitmBypass == true) ||
+                            container.certPinningBypassManager.shouldBypassTls(resolvedPkg, null)
+                        val decision = UdpFlowDecision(resolvedPkg, bypass, now)
+                        if (udpFlowCache.size >= MAX_UDP_FLOW_CACHE_SIZE) {
+                            evictStaleUdpFlows(now)
+                        }
+                        udpFlowCache[flowKey] = decision
+                        cachedUdpDecision = decision
+                        resolvedPkg
+                    }
+                } else {
+                    appUidResolver.resolvePackageName(
+                        protocol = packetInfo.protocol,
+                        srcAddress = packetInfo.srcAddress,
+                        srcPort = packetInfo.srcPort,
+                        dstAddress = packetInfo.dstAddress,
+                        dstPort = packetInfo.dstPort
+                    )
+                }
 
                 val appRule = appRulesCache[appPackage]
                 if (appRule != null && appRule.meteredOnly && appUidResolver.isActiveNetworkMetered()) {
@@ -278,8 +360,6 @@ class PourDataVpnService : VpnService() {
                     continue
                 }
 
-                val settings = container.settingsRepository.settings.value
-
                 // Intercept UDP DNS (port 53)
                 if (packetInfo.protocol == PROTO_UDP && packetInfo.dstPort == PORT_DNS && packetInfo.payloadLength > 0) {
                     val dnsPayload = buffer.copyOfRange(
@@ -288,43 +368,17 @@ class PourDataVpnService : VpnService() {
                     )
                     val query = DnsPacket.parseQuery(dnsPayload)
                     if (query != null) {
-                        val decision = if (settings.dnsAdBlockerEnabled && !isPaused) {
-                            container.dnsSinkholeEngine.isBlocked(query.question.name, settings.blockDohDot)
-                        } else {
-                            null
-                        }
-
-                        if (decision != null && decision.blocked) {
-                            val sinkholeResponse = DnsPacket.buildSinkholeResponse(query)
-                            val responsePacket = IpPacketParser.buildUdpResponsePacket(packetInfo, sinkholeResponse)
-                            writeTunPacket(output, responsePacket)
-
-                            container.statsRepository.recordEvent(
-                                appPackage = appPackage,
-                                host = query.question.name,
-                                action = "BLOCKED",
-                                reason = if (decision.isDohEndpoint) "DoH endpoint blocked" else "DNS sinkhole (${decision.matchedRule ?: "rule"})",
-                                bytesSaved = 18_432L,
-                                latencySavedMs = 35L,
-                                trackersDelta = 1L,
-                                requestsDelta = 1L
-                            )
-                            continue
-                        } else if (
-                            settings.deepOptimizationEnabled &&
-                            settings.dropQuicInDeepMode &&
-                            !isPaused &&
-                            (query.question.qType == DnsPacket.TYPE_HTTPS || query.question.qType == DnsPacket.TYPE_SVCB)
-                        ) {
-                            val emptyResponse = DnsPacket.buildEmptyNoErrorResponse(query)
-                            val responsePacket = IpPacketParser.buildUdpResponsePacket(packetInfo, emptyResponse)
+                        val immediateResp = buildImmediateDnsResponse(query, appPackage, settings)
+                        if (immediateResp != null) {
+                            val responsePacket = IpPacketParser.buildUdpResponsePacket(packetInfo, immediateResp)
                             writeTunPacket(output, responsePacket)
                             continue
                         } else {
-                            // Forward DNS query to upstream
                             serviceScope.launch {
                                 val upstreamResponse = forwarder.forwardUdpQuery(dnsPayload)
-                                    ?: forwarder.forwardTcpQuery(dnsPayload)
+                                    ?: forwarder.forwardTcpQuery(dnsPayload)?.let {
+                                        forwarder.clampResponseForUdp(it, query)
+                                    }
                                 if (upstreamResponse != null) {
                                     val responsePacket = IpPacketParser.buildUdpResponsePacket(packetInfo, upstreamResponse)
                                     writeTunPacket(output, responsePacket)
@@ -335,42 +389,51 @@ class PourDataVpnService : VpnService() {
                     }
                 }
 
-                // Block DNS-over-TLS (TCP port 853)
+                // Fast-reject Private DNS DoT probes directed to our internal virtual DNS (PCAPdroid model)
+                val dstHost = packetInfo.dstAddress.hostAddress
                 if (packetInfo.protocol == PROTO_TCP && packetInfo.dstPort == PORT_DOT &&
-                    settings.dnsAdBlockerEnabled && settings.blockDohDot && !isPaused
+                    (dstHost == VIRTUAL_DNS_IPV4 || dstHost == VIRTUAL_DNS_IPV6)
                 ) {
-                    val rstPacket = IpPacketParser.buildTcpPacket(
-                        ipVersion = packetInfo.ipVersion,
-                        srcAddress = packetInfo.dstAddress,
-                        dstAddress = packetInfo.srcAddress,
-                        srcPort = packetInfo.dstPort,
-                        dstPort = packetInfo.srcPort,
-                        seq = 0L,
-                        ack = (packetInfo.tcpSeq + packetInfo.payloadLength + if ((packetInfo.tcpFlags and TCP_SYN) != 0) 1L else 0L) and 0xFFFF_FFFFL,
-                        flags = TCP_RST or TCP_ACK,
-                        window = 0
-                    )
-                    writeTunPacket(output, rstPacket)
-                    container.statsRepository.recordEvent(
-                        appPackage = appPackage,
-                        host = packetInfo.dstAddress.hostAddress ?: "dot",
-                        action = "BLOCKED",
-                        reason = "DoT blocked (port 853)",
-                        requestsDelta = 1L
-                    )
+                    sendTcpRst(output, packetInfo)
                     continue
                 }
 
-                // Drop QUIC (UDP port 443) selectively in Deep Optimization mode so HTTP/3 falls back to HTTP/2 over TCP
+                // Block external DNS-over-TLS (TCP port 853) and DNS-over-QUIC (UDP port 853) when enabled
+                if (packetInfo.dstPort == PORT_DOT &&
+                    settings.dnsAdBlockerEnabled && settings.blockDohDot && !isPaused
+                ) {
+                    if (packetInfo.protocol == PROTO_TCP) {
+                        sendTcpRst(output, packetInfo)
+                        container.statsRepository.recordEvent(
+                            appPackage = appPackage,
+                            host = dstHost ?: "dot",
+                            action = "BLOCKED",
+                            reason = "DoT blocked (port 853)",
+                            requestsDelta = 1L
+                        )
+                        continue
+                    } else if (packetInfo.protocol == PROTO_UDP) {
+                        // Silently drop DoQ (UDP/853)
+                        container.statsRepository.recordEvent(
+                            appPackage = appPackage,
+                            host = dstHost ?: "doq",
+                            action = "BLOCKED",
+                            reason = "DoQ blocked (UDP port 853)",
+                            requestsDelta = 1L
+                        )
+                        continue
+                    }
+                }
+
+                // Silently drop blocked QUIC (UDP port 443) in Deep Optimization mode so browsers fall back
+                // cleanly to HTTP/2 over TCP without ECONNREFUSED -> ERR_QUIC_PROTOCOL_ERROR.
                 if (packetInfo.protocol == PROTO_UDP && packetInfo.dstPort == PORT_HTTPS &&
                     settings.deepOptimizationEnabled && settings.dropQuicInDeepMode && !isPaused
                 ) {
-                    val isMitmBypass = (appRule?.mitmBypass == true) ||
-                        container.certPinningBypassManager.shouldBypassTls(appPackage, null)
+                    val isMitmBypass = cachedUdpDecision?.isMitmBypass
+                        ?: ((appRule?.mitmBypass == true) ||
+                            container.certPinningBypassManager.shouldBypassTls(appPackage, null))
                     if (!isMitmBypass) {
-                        IpPacketParser.buildIcmpUnreachablePacket(packetInfo, buffer, length)?.let { icmp ->
-                            writeTunPacket(output, icmp)
-                        }
                         continue
                     }
                 }
@@ -385,6 +448,130 @@ class PourDataVpnService : VpnService() {
                     PROTO_UDP -> udpRelay.handlePacket(packetInfo, buffer)
                 }
             }
+        }
+    }
+
+    private fun buildImmediateDnsResponse(
+        query: com.pourdata.app.dns.ParsedDnsQuery,
+        appPackage: String,
+        settings: AppSettings
+    ): ByteArray? {
+        val container = PourDataApplication.container
+        val decision = if (settings.dnsAdBlockerEnabled && !isPaused) {
+            container.dnsSinkholeEngine.isBlocked(query.question.name, settings.blockDohDot)
+        } else {
+            null
+        }
+        if (decision != null && decision.blocked) {
+            container.statsRepository.recordEvent(
+                appPackage = appPackage,
+                host = query.question.name,
+                action = "BLOCKED",
+                reason = if (decision.isDohEndpoint) "DoH endpoint blocked" else "DNS sinkhole (${decision.matchedRule ?: "rule"})",
+                bytesSaved = 18_432L,
+                latencySavedMs = 35L,
+                trackersDelta = 1L,
+                requestsDelta = 1L
+            )
+            return DnsPacket.buildSinkholeResponse(query)
+        }
+        if (settings.deepOptimizationEnabled &&
+            settings.dropQuicInDeepMode &&
+            !isPaused &&
+            (query.question.qType == DnsPacket.TYPE_HTTPS || query.question.qType == DnsPacket.TYPE_SVCB)
+        ) {
+            return DnsPacket.buildEmptyNoErrorResponse(query)
+        }
+        return null
+    }
+
+    private fun processDnsQuery(
+        dnsPayload: ByteArray,
+        appPackage: String,
+        settings: AppSettings,
+        forwarder: DnsUpstreamForwarder,
+        preferTcp: Boolean
+    ): ByteArray? {
+        val query = DnsPacket.parseQuery(dnsPayload)
+        if (query != null) {
+            val immediate = buildImmediateDnsResponse(query, appPackage, settings)
+            if (immediate != null) return immediate
+        }
+        return if (preferTcp) {
+            forwarder.forwardTcpQuery(dnsPayload) ?: forwarder.forwardUdpQuery(dnsPayload)
+        } else {
+            forwarder.forwardUdpQuery(dnsPayload) ?: forwarder.forwardTcpQuery(dnsPayload)?.let {
+                forwarder.clampResponseForUdp(it, query)
+            }
+        }
+    }
+
+    private fun sendTcpRst(output: FileOutputStream, packetInfo: IpPacketInfo) {
+        if ((packetInfo.tcpFlags and TCP_RST) != 0) return
+        val hasAck = (packetInfo.tcpFlags and TCP_ACK) != 0
+        val rstPacket = if (hasAck) {
+            IpPacketParser.buildTcpPacket(
+                ipVersion = packetInfo.ipVersion,
+                srcAddress = packetInfo.dstAddress,
+                dstAddress = packetInfo.srcAddress,
+                srcPort = packetInfo.dstPort,
+                dstPort = packetInfo.srcPort,
+                seq = packetInfo.tcpAck,
+                ack = 0L,
+                flags = TCP_RST,
+                window = 0
+            )
+        } else {
+            val lenAdvance = packetInfo.payloadLength +
+                (if ((packetInfo.tcpFlags and TCP_SYN) != 0) 1L else 0L) +
+                (if ((packetInfo.tcpFlags and TCP_FIN) != 0) 1L else 0L)
+            IpPacketParser.buildTcpPacket(
+                ipVersion = packetInfo.ipVersion,
+                srcAddress = packetInfo.dstAddress,
+                dstAddress = packetInfo.srcAddress,
+                srcPort = packetInfo.dstPort,
+                dstPort = packetInfo.srcPort,
+                seq = 0L,
+                ack = (packetInfo.tcpSeq + lenAdvance) and 0xFFFF_FFFFL,
+                flags = TCP_RST or TCP_ACK,
+                window = 0
+            )
+        }
+        writeTunPacket(output, rstPacket)
+    }
+
+    private fun hasActiveIpv6Connectivity(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+            val activeNetwork = cm.activeNetwork ?: return false
+            val linkProps = cm.getLinkProperties(activeNetwork) ?: return false
+            val hasGlobalIpv6Addr = linkProps.linkAddresses.any { linkAddr ->
+                val addr = linkAddr.address
+                addr is Inet6Address &&
+                    !addr.isLinkLocalAddress &&
+                    !addr.isLoopbackAddress &&
+                    !addr.isMulticastAddress &&
+                    !addr.isAnyLocalAddress
+            }
+            if (hasGlobalIpv6Addr) return true
+            linkProps.routes.any { route ->
+                route.isDefaultRoute && route.destination.address is Inet6Address
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun evictStaleUdpFlows(now: Long) {
+        val it = udpFlowCache.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (now - entry.value.lastSeenMs > UDP_FLOW_CACHE_TTL_MS) {
+                it.remove()
+            }
+        }
+        if (udpFlowCache.size >= MAX_UDP_FLOW_CACHE_SIZE) {
+            udpFlowCache.clear()
         }
     }
 
@@ -445,6 +632,8 @@ class PourDataVpnService : VpnService() {
         tcpRelayManager = null
         udpRelayManager?.closeAll()
         udpRelayManager = null
+        udpFlowCache.clear()
+        isSystemCaVerified = false
 
         localProxyServer?.stop()
         localProxyServer = null
@@ -482,5 +671,15 @@ class PourDataVpnService : VpnService() {
         stopVpn()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    companion object {
+        private const val VPN_MTU = 10000
+        private const val VIRTUAL_IPV4_ADDR = "10.215.173.1"
+        private const val VIRTUAL_IPV6_ADDR = "fd00:1:fd00:1:fd00:1:fd00:1"
+        private const val VIRTUAL_DNS_IPV4 = "10.215.173.2"
+        private const val VIRTUAL_DNS_IPV6 = "fd00:1:fd00:1:fd00:1:fd00:2"
+        private const val UDP_FLOW_CACHE_TTL_MS = 120_000L
+        private const val MAX_UDP_FLOW_CACHE_SIZE = 2048
     }
 }

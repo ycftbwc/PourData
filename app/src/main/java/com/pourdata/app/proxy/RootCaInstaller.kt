@@ -17,8 +17,15 @@ object RootCaInstaller {
         val message: String
     )
 
+    internal data class ShellResult(
+        val exitCode: Int,
+        val output: String,
+        val timedOut: Boolean
+    )
+
     private const val ROOT_CHECK_TIMEOUT_SECONDS = 10L
     private const val INSTALL_TIMEOUT_SECONDS = 30L
+    internal const val MIN_CA_COUNT_GUARD = 10
 
     /**
      * Computes OpenSSL's `subject_hash_old` filename (`<8-hex>.0`) for an X.509 certificate:
@@ -39,48 +46,15 @@ object RootCaInstaller {
     }
 
     suspend fun isRootAvailable(): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val process = ProcessBuilder("su", "-c", "id")
-                .redirectErrorStream(true)
-                .start()
-            val completed = process.waitFor(ROOT_CHECK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            if (!completed) {
-                process.destroyForcibly()
-                return@withContext false
-            }
-            val output = process.inputStream.bufferedReader().use { it.readText() }
-            process.exitValue() == 0 && output.contains("uid=0")
-        } catch (_: Exception) {
-            false
-        }
+        val result = runRootShell("id\n", ROOT_CHECK_TIMEOUT_SECONDS)
+        !result.timedOut && result.exitCode == 0 && result.output.contains("uid=0")
     }
 
     suspend fun isInstalledInZygote(cert: X509Certificate): Boolean = withContext(Dispatchers.IO) {
         val filename = subjectHashOldFilename(cert)
-        try {
-            val checkCmd = """
-                export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
-                Z=${'$'}(pidof zygote64 2>/dev/null || pidof zygote 2>/dev/null || echo 1)
-                Z=${'$'}{Z%% *}
-                if command -v nsenter >/dev/null 2>&1; then
-                  nsenter -t "${'$'}Z" -m /system/bin/sh -c "ls '/system/etc/security/cacerts/$filename' && { [ ! -d /apex/com.android.conscrypt/cacerts ] || ls '/apex/com.android.conscrypt/cacerts/$filename'; }"
-                else
-                  ls '/system/etc/security/cacerts/$filename' && { [ ! -d /apex/com.android.conscrypt/cacerts ] || ls '/apex/com.android.conscrypt/cacerts/$filename'; }
-                fi
-            """.trimIndent()
-            val process = ProcessBuilder("su", "-c", checkCmd)
-                .redirectErrorStream(true)
-                .start()
-            val completed = process.waitFor(ROOT_CHECK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            if (!completed) {
-                process.destroyForcibly()
-                return@withContext false
-            }
-            val output = process.inputStream.bufferedReader().use { it.readText() }
-            process.exitValue() == 0 && output.contains(filename)
-        } catch (_: Exception) {
-            false
-        }
+        val verifyScript = buildVerifyZygoteScript(filename)
+        val result = runRootShell(verifyScript, ROOT_CHECK_TIMEOUT_SECONDS)
+        !result.timedOut && result.exitCode == 0 && result.output.contains("VERIFIED:$filename")
     }
 
     suspend fun install(
@@ -92,93 +66,18 @@ object RootCaInstaller {
         val cacheFile = File(context.cacheDir, "pourdata-ca-root-install.pem")
         try {
             cacheFile.writeText(pemContent, Charsets.US_ASCII)
-            val escapedCachePath = cacheFile.absolutePath.replace("'", "'\\''")
+            val script = buildInstallScript(cacheFile.absolutePath, filename)
 
-            val script = """
-                set -e
-                export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
-                CERT_SRC='$escapedCachePath'
-                CERT_TMP='/data/local/tmp/pourdata-ca.pem'
-                HASH_NAME='$filename'
-                STAGE='/data/local/tmp/pd-ca-stage'
-                SYS_DIR='/system/etc/security/cacerts'
-                APEX_DIR='/apex/com.android.conscrypt/cacerts'
-
-                cp "${'$'}CERT_SRC" "${'$'}CERT_TMP"
-                chmod 644 "${'$'}CERT_TMP"
-
-                SRC="${'$'}SYS_DIR"
-                [ -d "${'$'}APEX_DIR" ] && SRC="${'$'}APEX_DIR"
-
-                rm -rf "${'$'}STAGE"
-                mkdir -p -m 755 "${'$'}STAGE"
-                cp "${'$'}SRC"/* "${'$'}STAGE"/ 2>/dev/null || true
-                cp "${'$'}CERT_TMP" "${'$'}STAGE/${'$'}HASH_NAME"
-                chown 0:0 "${'$'}STAGE" "${'$'}STAGE"/* 2>/dev/null || true
-                chmod 755 "${'$'}STAGE"
-                chmod 644 "${'$'}STAGE"/*
-                chcon -R u:object_r:system_file:s0 "${'$'}STAGE" 2>/dev/null || true
-
-                APPLY_NS_CMD='
-                  export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
-                  if ! grep -q " /system/etc/security/cacerts tmpfs " /proc/self/mounts 2>/dev/null; then
-                    mount -t tmpfs tmpfs /system/etc/security/cacerts
-                  fi
-                  cp /data/local/tmp/pd-ca-stage/* /system/etc/security/cacerts/
-                  chown 0:0 /system/etc/security/cacerts /system/etc/security/cacerts/* 2>/dev/null || true
-                  chmod 755 /system/etc/security/cacerts
-                  chmod 644 /system/etc/security/cacerts/*
-                  chcon -R u:object_r:system_file:s0 /system/etc/security/cacerts 2>/dev/null || true
-                  if [ -d /apex/com.android.conscrypt/cacerts ]; then
-                    if ! grep -q " /apex/com.android.conscrypt/cacerts tmpfs " /proc/self/mounts 2>/dev/null; then
-                      mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts 2>/dev/null || true
-                    fi
-                  fi
-                '
-
-                if command -v nsenter >/dev/null 2>&1; then
-                  nsenter -t 1 -m /system/bin/sh -c "${'$'}APPLY_NS_CMD" || /system/bin/sh -c "${'$'}APPLY_NS_CMD"
-                else
-                  /system/bin/sh -c "${'$'}APPLY_NS_CMD"
-                fi
-
-                if command -v nsenter >/dev/null 2>&1; then
-                  SEEN_NS=" ${'$'}(readlink /proc/1/ns/mnt 2>/dev/null || true) "
-                  for NS_LINK in /proc/[0-9]*/ns/mnt; do
-                    PID="${'$'}{NS_LINK#/proc/}"
-                    PID="${'$'}{PID%/ns/mnt}"
-                    NS_ID="${'$'}(readlink "${'$'}NS_LINK" 2>/dev/null || true)"
-                    [ -z "${'$'}NS_ID" ] && continue
-                    case "${'$'}SEEN_NS" in
-                      *" ${'$'}NS_ID "*) continue ;;
-                    esac
-                    SEEN_NS="${'$'}SEEN_NS${'$'}NS_ID "
-                    nsenter -t "${'$'}PID" -m /system/bin/sh -c "${'$'}APPLY_NS_CMD" 2>/dev/null || true
-                  done
-                fi
-
-                rm -rf "${'$'}STAGE" "${'$'}CERT_TMP"
-            """.trimIndent() + "\n"
-
-            val process = ProcessBuilder("su", "-c", "sh")
-                .redirectErrorStream(true)
-                .start()
-            process.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
-                writer.write(script)
-                writer.flush()
-            }
-            val completed = process.waitFor(INSTALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            if (!completed) {
-                process.destroyForcibly()
+            val installRes = runRootShell(script, INSTALL_TIMEOUT_SECONDS)
+            if (installRes.timedOut) {
                 return@withContext InstallResult(
                     success = false,
                     filename = filename,
                     message = "Root install timed out after ${INSTALL_TIMEOUT_SECONDS}s."
                 )
             }
-            val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
-            if (process.exitValue() != 0) {
-                val detail = output.ifEmpty { "exit code ${process.exitValue()}" }
+            if (installRes.exitCode != 0) {
+                val detail = installRes.output.ifEmpty { "exit code ${installRes.exitCode}" }
                 return@withContext InstallResult(
                     success = false,
                     filename = filename,
@@ -186,39 +85,17 @@ object RootCaInstaller {
                 )
             }
 
-            // Verify the certificate is present in PID 1 and zygote64/zygote mount namespaces
-            val verifyCmd = """
-                export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
-                Z=${'$'}(pidof zygote64 2>/dev/null || pidof zygote 2>/dev/null || echo 1)
-                Z=${'$'}{Z%% *}
-                if command -v nsenter >/dev/null 2>&1; then
-                  nsenter -t 1 -m ls '/system/etc/security/cacerts/$filename'
-                  nsenter -t "${'$'}Z" -m ls '/system/etc/security/cacerts/$filename'
-                  if nsenter -t "${'$'}Z" -m /system/bin/sh -c '[ -d /apex/com.android.conscrypt/cacerts ]'; then
-                    nsenter -t "${'$'}Z" -m ls '/apex/com.android.conscrypt/cacerts/$filename'
-                  fi
-                else
-                  ls '/system/etc/security/cacerts/$filename'
-                  if [ -d /apex/com.android.conscrypt/cacerts ]; then
-                    ls '/apex/com.android.conscrypt/cacerts/$filename'
-                  fi
-                fi
-            """.trimIndent()
-            val verifyProcess = ProcessBuilder("su", "-c", verifyCmd)
-                .redirectErrorStream(true)
-                .start()
-            val verifyCompleted = verifyProcess.waitFor(ROOT_CHECK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            if (!verifyCompleted) {
-                verifyProcess.destroyForcibly()
+            val verifyScript = buildVerifyZygoteScript(filename)
+            val verifyRes = runRootShell(verifyScript, ROOT_CHECK_TIMEOUT_SECONDS)
+            if (verifyRes.timedOut) {
                 return@withContext InstallResult(
                     success = false,
                     filename = filename,
                     message = "Verification timed out."
                 )
             }
-            val verifyOutput = verifyProcess.inputStream.bufferedReader().use { it.readText() }.trim()
-            if (verifyProcess.exitValue() != 0 || !verifyOutput.contains(filename)) {
-                val detail = verifyOutput.ifEmpty { "file not found in system trust store" }
+            if (verifyRes.exitCode != 0 || !verifyRes.output.contains("VERIFIED:$filename")) {
+                val detail = verifyRes.output.ifEmpty { "file not found in system/zygote trust store" }
                 return@withContext InstallResult(
                     success = false,
                     filename = filename,
@@ -229,7 +106,7 @@ object RootCaInstaller {
             InstallResult(
                 success = true,
                 filename = filename,
-                message = "Installed as system CA (until reboot)"
+                message = "Installed as system CA (until reboot). Force-stop and reopen Chrome/browsers so CertVerifierService picks up the new CA."
             )
         } catch (e: Exception) {
             InstallResult(
@@ -239,6 +116,308 @@ object RootCaInstaller {
             )
         } finally {
             runCatching { cacheFile.delete() }
+        }
+    }
+
+    internal fun buildProbeContextSnippet(): String {
+        return """
+            probe_ctx() {
+              _target="${'$'}1"
+              _fallback="${'$'}2"
+              _line="${'$'}(ls -Z "${'$'}_target"/* 2>/dev/null | head -n 1)"
+              [ -z "${'$'}_line" ] && _line="${'$'}(ls -Zd "${'$'}_target" 2>/dev/null | head -n 1)"
+              _ctx=""
+              for _tok in ${'$'}_line; do
+                case "${'$'}_tok" in
+                  u:object_r:*) _ctx="${'$'}_tok"; break ;;
+                esac
+              done
+              if [ -n "${'$'}_ctx" ]; then
+                printf '%s\n' "${'$'}_ctx"
+              else
+                printf '%s\n' "${'$'}_fallback"
+              fi
+            }
+            SDK_INT="${'$'}(getprop ro.build.version.sdk 2>/dev/null || echo 0)"
+            if [ -d "${'$'}APEX_DIR" ] || [ "${'$'}SDK_INT" -ge 34 ] 2>/dev/null; then
+              APEX_FALLBACK="u:object_r:system_security_cacerts_file:s0"
+            else
+              APEX_FALLBACK="u:object_r:system_file:s0"
+            fi
+            SYS_CTX="${'$'}(probe_ctx "${'$'}SYS_DIR" "u:object_r:system_file:s0")"
+            APEX_CTX="${'$'}(probe_ctx "${'$'}APEX_DIR" "${'$'}APEX_FALLBACK")"
+        """.trimIndent()
+    }
+
+    internal fun buildInstallScript(certSourcePath: String, filename: String): String {
+        val escapedCachePath = certSourcePath.replace("'", "'\\''")
+        val hashBase = filename.removeSuffix(".0")
+        val probeSnippet = buildProbeContextSnippet().prependIndent("            ")
+        return """
+            set -e
+            export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
+            CERT_SRC='$escapedCachePath'
+            CERT_TMP='/data/local/tmp/pourdata-ca.pem'
+            HASH_NAME='$filename'
+            HASH_BASE='$hashBase'
+            STAGE='/data/local/tmp/pd-ca-stage'
+            BIND_DIR='/data/local/tmp/pd-ca-bind'
+            SYS_DIR='/system/etc/security/cacerts'
+            APEX_DIR='/apex/com.android.conscrypt/cacerts'
+
+            cleanup() {
+              umount "${'$'}BIND_DIR" 2>/dev/null || true
+              rmdir "${'$'}BIND_DIR" 2>/dev/null || true
+              rm -rf "${'$'}STAGE" "${'$'}CERT_TMP"
+            }
+            trap cleanup EXIT
+
+            # Remove any user-disabled tombstone entries for this CA hash
+            rm -f /data/misc/user/*/cacerts-removed/${'$'}{HASH_BASE}.* 2>/dev/null || true
+
+            cp "${'$'}CERT_SRC" "${'$'}CERT_TMP"
+            chmod 644 "${'$'}CERT_TMP"
+
+${probeSnippet}
+
+            SRC="${'$'}SYS_DIR"
+            STAGE_CTX="${'$'}SYS_CTX"
+            if [ -d "${'$'}APEX_DIR" ]; then
+              SRC="${'$'}APEX_DIR"
+              STAGE_CTX="${'$'}APEX_CTX"
+            fi
+
+            rm -rf "${'$'}STAGE"
+            mkdir -p -m 755 "${'$'}STAGE"
+            cp "${'$'}SRC"/* "${'$'}STAGE"/
+            cp "${'$'}CERT_TMP" "${'$'}STAGE/${'$'}HASH_NAME"
+            chown 0:0 "${'$'}STAGE" "${'$'}STAGE"/*
+            chmod 755 "${'$'}STAGE"
+            chmod 644 "${'$'}STAGE"/*
+            chcon -R "${'$'}STAGE_CTX" "${'$'}STAGE" 2>/dev/null || true
+
+            STAGE_COUNT=${'$'}(ls -1 "${'$'}STAGE" | wc -l)
+            if [ "${'$'}STAGE_COUNT" -le $MIN_CA_COUNT_GUARD ]; then
+              echo "Safety guard aborted: staged cert count (${'$'}STAGE_COUNT) <= $MIN_CA_COUNT_GUARD"
+              exit 1
+            fi
+
+            copy_store() {
+              _src="${'$'}1"
+              _dst="${'$'}2"
+              _ctx="${'$'}3"
+              if cp -a --preserve=motc "${'$'}_src"/. "${'$'}_dst"/ 2>/dev/null; then
+                :
+              else
+                cp -f "${'$'}_src"/* "${'$'}_dst"/
+                chown 0:0 "${'$'}_dst" "${'$'}_dst"/*
+                chmod 755 "${'$'}_dst"
+                chmod 644 "${'$'}_dst"/*
+              fi
+              chcon -R "${'$'}_ctx" "${'$'}_dst" 2>/dev/null || true
+            }
+
+            has_valid_store() {
+              _dir="${'$'}1"
+              _ctx="${'$'}2"
+              [ -f "${'$'}_dir/${'$'}HASH_NAME" ] || return 1
+              _cnt=${'$'}(ls -1 "${'$'}_dir" 2>/dev/null | wc -l)
+              [ "${'$'}_cnt" -gt $MIN_CA_COUNT_GUARD ] || return 1
+              if [ "${'$'}(getenforce 2>/dev/null)" != "Enforcing" ]; then
+                return 0
+              fi
+              _cur_ctx=${'$'}(ls -Z "${'$'}_dir/${'$'}HASH_NAME" 2>/dev/null | head -n 1)
+              case "${'$'}_cur_ctx" in
+                *"${'$'}_ctx"*) return 0 ;;
+              esac
+              return 1
+            }
+
+            # 1. Populate /system/etc/security/cacerts
+            if grep -Fq " ${'$'}SYS_DIR tmpfs " /proc/self/mounts 2>/dev/null; then
+              if ! has_valid_store "${'$'}SYS_DIR" "${'$'}SYS_CTX"; then
+                umount -l "${'$'}SYS_DIR" 2>/dev/null || true
+              fi
+            fi
+            if ! grep -Fq " ${'$'}SYS_DIR tmpfs " /proc/self/mounts 2>/dev/null; then
+              mount -t tmpfs tmpfs "${'$'}SYS_DIR"
+            fi
+            if ! has_valid_store "${'$'}SYS_DIR" "${'$'}SYS_CTX"; then
+              if ! copy_store "${'$'}STAGE" "${'$'}SYS_DIR" "${'$'}SYS_CTX"; then
+                umount -l "${'$'}SYS_DIR" 2>/dev/null || true
+                echo "Failed copying certs to ${'$'}SYS_DIR"
+                exit 1
+              fi
+            fi
+            SYS_COUNT=${'$'}(ls -1 "${'$'}SYS_DIR" 2>/dev/null | wc -l)
+            if [ "${'$'}SYS_COUNT" -le $MIN_CA_COUNT_GUARD ] || [ ! -f "${'$'}SYS_DIR/${'$'}HASH_NAME" ]; then
+              umount -l "${'$'}SYS_DIR" 2>/dev/null || true
+              echo "System store verification failed (count=${'$'}SYS_COUNT)"
+              exit 1
+            fi
+
+            # 2. Populate /apex/com.android.conscrypt/cacerts & inject into init + zygotes + app PIDs
+            if [ -d "${'$'}APEX_DIR" ]; then
+              if grep -Fq " ${'$'}APEX_DIR " /proc/self/mountinfo 2>/dev/null; then
+                if ! has_valid_store "${'$'}APEX_DIR" "${'$'}APEX_CTX"; then
+                  umount -l "${'$'}APEX_DIR" 2>/dev/null || true
+                fi
+              fi
+              if ! grep -Fq " ${'$'}APEX_DIR " /proc/self/mountinfo 2>/dev/null; then
+                mount -t tmpfs tmpfs "${'$'}APEX_DIR"
+                if ! copy_store "${'$'}STAGE" "${'$'}APEX_DIR" "${'$'}APEX_CTX"; then
+                  umount -l "${'$'}APEX_DIR" 2>/dev/null || true
+                  echo "Failed copying certs to ${'$'}APEX_DIR"
+                  exit 1
+                fi
+              fi
+              APEX_COUNT=${'$'}(ls -1 "${'$'}APEX_DIR" 2>/dev/null | wc -l)
+              if [ "${'$'}APEX_COUNT" -le $MIN_CA_COUNT_GUARD ] || [ ! -f "${'$'}APEX_DIR/${'$'}HASH_NAME" ]; then
+                umount -l "${'$'}APEX_DIR" 2>/dev/null || true
+                echo "APEX store verification failed (count=${'$'}APEX_COUNT)"
+                exit 1
+              fi
+
+              if command -v nsenter >/dev/null 2>&1; then
+                umount "${'$'}BIND_DIR" 2>/dev/null || true
+                mkdir -p -m 755 "${'$'}BIND_DIR"
+                mount --bind "${'$'}APEX_DIR" "${'$'}BIND_DIR"
+
+                ZYGOTE_PIDS=""
+                for _zname in zygote zygote64 webview_zygote usap32 usap64; do
+                  for _zp in ${'$'}(pidof "${'$'}_zname" 2>/dev/null); do
+                    ZYGOTE_PIDS="${'$'}ZYGOTE_PIDS ${'$'}_zp"
+                  done
+                done
+
+                CHILD_PIDS=""
+                for _zp in ${'$'}ZYGOTE_PIDS; do
+                  _kids=${'$'}(ps -o pid=,ppid= 2>/dev/null | awk -v ppid="${'$'}_zp" '${'$'}2==ppid { print ${'$'}1 }')
+                  if [ -z "${'$'}_kids" ]; then
+                    _kids=${'$'}(ps 2>/dev/null | awk -v ppid="${'$'}_zp" '${'$'}3==ppid { print ${'$'}2 }')
+                  fi
+                  CHILD_PIDS="${'$'}CHILD_PIDS ${'$'}_kids"
+                done
+
+                TARGET_PIDS="1 ${'$'}ZYGOTE_PIDS ${'$'}CHILD_PIDS"
+                SEEN_NS=" ${'$'}(readlink /proc/self/ns/mnt 2>/dev/null || true) "
+                for _pid in ${'$'}TARGET_PIDS; do
+                  [ -e "/proc/${'$'}_pid/ns/mnt" ] || continue
+                  _ns=${'$'}(readlink "/proc/${'$'}_pid/ns/mnt" 2>/dev/null || true)
+                  [ -z "${'$'}_ns" ] && continue
+                  case "${'$'}SEEN_NS" in
+                    *" ${'$'}_ns "*) continue ;;
+                  esac
+                  _needs_inject=0
+                  if ! grep -Fq " ${'$'}APEX_DIR " "/proc/${'$'}_pid/mountinfo" 2>/dev/null; then
+                    _needs_inject=1
+                  elif nsenter --mount="/proc/${'$'}_pid/ns/mnt" -- test ! -f "${'$'}APEX_DIR/${'$'}HASH_NAME" 2>/dev/null; then
+                    _needs_inject=1
+                  fi
+                  if [ "${'$'}_needs_inject" -eq 1 ]; then
+                    SEEN_NS="${'$'}SEEN_NS${'$'}_ns "
+                    nsenter --mount="/proc/${'$'}_pid/ns/mnt" -- /system/bin/sh -c "
+                      while grep -Fq ' ${'$'}APEX_DIR ' /proc/self/mountinfo 2>/dev/null && [ ! -f '${'$'}APEX_DIR/${'$'}HASH_NAME' ]; do
+                        umount -l '${'$'}APEX_DIR' 2>/dev/null || break
+                      done
+                      if (cd '${'$'}BIND_DIR' && [ -f '${'$'}HASH_NAME' ] && mount --bind . '${'$'}APEX_DIR') 2>/dev/null; then
+                        exit 0
+                      fi
+                      mount -t tmpfs tmpfs '${'$'}APEX_DIR' || exit 1
+                      if cp -a --preserve=motc '${'$'}STAGE'/. '${'$'}APEX_DIR'/ 2>/dev/null || (cp -f '${'$'}STAGE'/* '${'$'}APEX_DIR'/ && chown 0:0 '${'$'}APEX_DIR' '${'$'}APEX_DIR'/* && chmod 755 '${'$'}APEX_DIR' && chmod 644 '${'$'}APEX_DIR'/*); then
+                        chcon -R '${'$'}APEX_CTX' '${'$'}APEX_DIR' 2>/dev/null || true
+                        exit 0
+                      fi
+                      umount -l '${'$'}APEX_DIR' 2>/dev/null || true
+                      exit 1
+                    " 2>/dev/null || true
+                  fi
+                done
+              fi
+            fi
+        """.trimIndent() + "\n"
+    }
+
+    internal fun buildVerifyZygoteScript(filename: String): String {
+        val hashBase = filename.removeSuffix(".0")
+        return """
+            export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
+            HASH_NAME='$filename'
+            HASH_BASE='$hashBase'
+            SYS_DIR='/system/etc/security/cacerts'
+            APEX_DIR='/apex/com.android.conscrypt/cacerts'
+
+            for _rem in /data/misc/user/*/cacerts-removed/${'$'}{HASH_BASE}.*; do
+              if [ -e "${'$'}_rem" ]; then
+                echo "Disabled tombstone present: ${'$'}_rem"
+                exit 1
+              fi
+            done
+
+            ZYGOTE_PIDS=""
+            for _zname in zygote zygote64 webview_zygote; do
+              for _zp in ${'$'}(pidof "${'$'}_zname" 2>/dev/null); do
+                ZYGOTE_PIDS="${'$'}ZYGOTE_PIDS ${'$'}_zp"
+              done
+            done
+            [ -z "${'$'}ZYGOTE_PIDS" ] && ZYGOTE_PIDS="1"
+
+            if command -v nsenter >/dev/null 2>&1; then
+              for _zp in ${'$'}ZYGOTE_PIDS; do
+                [ -e "/proc/${'$'}_zp/ns/mnt" ] || continue
+                nsenter --mount="/proc/${'$'}_zp/ns/mnt" -- /system/bin/sh -c "
+                  [ -f '${'$'}SYS_DIR/${'$'}HASH_NAME' ] || exit 1
+                  if [ -d '${'$'}APEX_DIR' ]; then
+                    [ -f '${'$'}APEX_DIR/${'$'}HASH_NAME' ] || exit 1
+                  fi
+                " || { echo "Missing in ns pid=${'$'}_zp"; exit 1; }
+              done
+            else
+              [ -f "${'$'}SYS_DIR/${'$'}HASH_NAME" ] || { echo "Missing in ${'$'}SYS_DIR"; exit 1; }
+              if [ -d "${'$'}APEX_DIR" ]; then
+                [ -f "${'$'}APEX_DIR/${'$'}HASH_NAME" ] || { echo "Missing in ${'$'}APEX_DIR"; exit 1; }
+              fi
+            fi
+            echo "VERIFIED:${'$'}HASH_NAME"
+        """.trimIndent() + "\n"
+    }
+
+    private fun runRootShell(script: String, timeoutSeconds: Long): ShellResult {
+        val mmResult = execSu(arrayOf("su", "-mm", "-c", "sh"), script, timeoutSeconds)
+        if (!mmResult.timedOut && mmResult.exitCode != 0 && isSuMmUnsupported(mmResult.output)) {
+            return execSu(arrayOf("su", "-c", "sh"), script, timeoutSeconds)
+        }
+        return mmResult
+    }
+
+    private fun isSuMmUnsupported(output: String): Boolean {
+        if (output.isBlank()) return true
+        val lower = output.lowercase(Locale.US)
+        return lower.contains("unknown option") ||
+            lower.contains("invalid option") ||
+            lower.contains("unrecognized option") ||
+            lower.contains("usage:") ||
+            lower.contains("-mm")
+    }
+
+    private fun execSu(command: Array<String>, script: String, timeoutSeconds: Long): ShellResult {
+        return try {
+            val process = ProcessBuilder(*command)
+                .redirectErrorStream(true)
+                .start()
+            process.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write(script)
+                writer.flush()
+            }
+            val completed = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            if (!completed) {
+                process.destroyForcibly()
+                return ShellResult(exitCode = -1, output = "Timed out", timedOut = true)
+            }
+            val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
+            ShellResult(exitCode = process.exitValue(), output = output, timedOut = false)
+        } catch (e: Exception) {
+            ShellResult(exitCode = -1, output = e.message ?: "exec failed", timedOut = false)
         }
     }
 }

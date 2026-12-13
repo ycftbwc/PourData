@@ -9,24 +9,68 @@ import java.net.InetSocketAddress
 import java.net.Socket
 
 class DnsUpstreamForwarder(
-    private val primaryDns: String = "1.1.1.1",
+    private val primaryDnsProvider: () -> String,
     private val fallbackDns: String = "8.8.8.8",
     private val timeoutMs: Int = 2500,
     private val protectSocket: (DatagramSocket) -> Boolean = { true },
     private val protectTcpSocket: (Socket) -> Boolean = { true },
 ) {
+    constructor(
+        primaryDns: String = "1.1.1.1",
+        fallbackDns: String = "8.8.8.8",
+        timeoutMs: Int = 2500,
+        protectSocket: (DatagramSocket) -> Boolean = { true },
+        protectTcpSocket: (Socket) -> Boolean = { true },
+    ) : this(
+        primaryDnsProvider = { primaryDns },
+        fallbackDns = fallbackDns,
+        timeoutMs = timeoutMs,
+        protectSocket = protectSocket,
+        protectTcpSocket = protectTcpSocket
+    )
+
+    private fun upstreamServers(): List<String> {
+        val primary = primaryDnsProvider().trim().ifBlank { DEFAULT_PRIMARY_DNS }
+        return listOf(primary, fallbackDns, IPV6_PRIMARY_DNS, IPV6_FALLBACK_DNS)
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+
     fun forwardUdpQuery(queryBytes: ByteArray): ByteArray? {
         if (queryBytes.isEmpty()) return null
 
-        return queryUpstream(primaryDns, queryBytes)
-            ?: queryUpstream(fallbackDns, queryBytes)
+        for (server in upstreamServers()) {
+            val resp = queryUpstream(server, queryBytes)
+            if (resp != null) return resp
+        }
+        return null
     }
 
     fun forwardTcpQuery(queryBytes: ByteArray): ByteArray? {
         if (queryBytes.isEmpty()) return null
 
-        return queryUpstreamTcp(primaryDns, queryBytes)
-            ?: queryUpstreamTcp(fallbackDns, queryBytes)
+        for (server in upstreamServers()) {
+            val resp = queryUpstreamTcp(server, queryBytes)
+            if (resp != null) return resp
+        }
+        return null
+    }
+
+    fun clampResponseForUdp(responseBytes: ByteArray, query: ParsedDnsQuery?): ByteArray {
+        if (responseBytes.size <= MAX_UDP_DNS_SIZE) return responseBytes
+        if (query != null) {
+            val truncated = DnsPacket.buildEmptyNoErrorResponse(query)
+            if (truncated.size >= 4) {
+                // Set TC (Truncation) bit (0x0200) in DNS header flags so client retries over TCP/53
+                truncated[2] = ((truncated[2].toInt() and 0xFF) or 0x02).toByte()
+            }
+            return truncated
+        }
+        val clamped = responseBytes.copyOf(MAX_UDP_DNS_SIZE)
+        if (clamped.size >= 4) {
+            clamped[2] = ((clamped[2].toInt() and 0xFF) or 0x02).toByte()
+        }
+        return clamped
     }
 
     private fun queryUpstreamTcp(dnsServer: String, queryBytes: ByteArray): ByteArray? {
@@ -96,6 +140,9 @@ class DnsUpstreamForwarder(
 
     companion object {
         private const val DNS_PORT = 53
-        private const val MAX_UDP_DNS_SIZE = 4096
+        private const val DEFAULT_PRIMARY_DNS = "1.1.1.1"
+        private const val IPV6_PRIMARY_DNS = "2606:4700:4700::1111"
+        private const val IPV6_FALLBACK_DNS = "2001:4860:4860::8888"
+        const val MAX_UDP_DNS_SIZE = 4096
     }
 }

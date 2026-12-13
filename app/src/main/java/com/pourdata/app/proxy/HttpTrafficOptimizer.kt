@@ -2,6 +2,7 @@ package com.pourdata.app.proxy
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
 import com.pourdata.app.cloudflare.CertPinningBypassManager
 import com.pourdata.app.cloudflare.CloudflareBypassDetector
 import com.pourdata.app.data.AppSettings
@@ -298,8 +299,9 @@ class HttpTrafficOptimizer(
                 )
             }
 
-            // 6. Optimize headers (preserving native User-Agent)
-            val outboundHeaders = if (settings.headerOptimizationEnabled && !isCloudflareRequestBypass) {
+            // 6. Optimize headers (preserving native User-Agent and Upgrade/WebSocket headers)
+            val isUpgradeRequest = isWebSocketOrUpgradeRequest(request.headers)
+            val outboundHeaders = if (settings.headerOptimizationEnabled && !isCloudflareRequestBypass && !isUpgradeRequest) {
                 headerOptimizer.optimizeRequestHeaders(
                     headers = request.headers,
                     path = path,
@@ -309,11 +311,13 @@ class HttpTrafficOptimizer(
             } else {
                 request.headers.toMutableMap()
             }
-            setHeaderCI(outboundHeaders, "Connection", "close")
-            val clientAcceptEncoding = getHeaderCI(request.headers, "Accept-Encoding")
-            removeHeaderCI(outboundHeaders, "Accept-Encoding")
-            if (clientAcceptEncoding != null && clientAcceptEncoding.contains("gzip", ignoreCase = true)) {
-                setHeaderCI(outboundHeaders, "Accept-Encoding", "gzip")
+            if (!isUpgradeRequest) {
+                setHeaderCI(outboundHeaders, "Connection", "close")
+                val clientAcceptEncoding = getHeaderCI(request.headers, "Accept-Encoding")
+                removeHeaderCI(outboundHeaders, "Accept-Encoding")
+                if (clientAcceptEncoding != null && clientAcceptEncoding.contains("gzip", ignoreCase = true)) {
+                    setHeaderCI(outboundHeaders, "Accept-Encoding", "gzip")
+                }
             }
             if (settings.dropQuicInDeepMode) {
                 removeHeaderCI(outboundHeaders, "Alt-Used")
@@ -337,6 +341,12 @@ class HttpTrafficOptimizer(
                 val finalSocket: Socket = if (isTls) {
                     val sslSocket = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                         .createSocket(upstreamSocket, hostHeader, targetPort, true) as javax.net.ssl.SSLSocket
+                    val params = sslSocket.sslParameters
+                    params.endpointIdentificationAlgorithm = "HTTPS"
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        params.applicationProtocols = arrayOf("http/1.1")
+                    }
+                    sslSocket.sslParameters = params
                     sslSocket.startHandshake()
                     sslSocket
                 } else {
@@ -361,143 +371,255 @@ class HttpTrafficOptimizer(
                     }
                     upOut.flush()
 
-                    val response = readHttpResponse(upIn, request.method)
-                    if (response == null) {
+                    val responseHead = readHttpResponseHead(upIn)
+                    if (responseHead == null) {
                         shouldCloseAfterResponse = true
                         return@use
                     }
 
+                    // Handle 101 Switching Protocols (WebSockets / Upgrade) -> bidirectional raw relay
+                    if (responseHead.statusCode == 101) {
+                        val upgradeHeaders = LinkedHashMap(responseHead.headers)
+                        writeHttpResponseHead(clientOut, responseHead.statusLine, upgradeHeaders)
+                        clientOut.flush()
+                        responseWritten = true
+                        shouldCloseAfterResponse = true
+                        statsSink.recordEvent(
+                            appPackage = appPackage,
+                            host = hostHeader,
+                            path = path,
+                            action = "PASSTHROUGH",
+                            reason = "WebSocket / Upgrade 101",
+                            requestsDelta = 1L
+                        )
+                        try {
+                            sock.soTimeout = 0
+                        } catch (_: Exception) {
+                        }
+                        relayBidirectionalRaw(clientIn, clientOut, upIn, upOut, sock)
+                        return@use
+                    }
+
                     // Inspect for Cloudflare protection
-                    val multiHeaders = response.headers.mapValues { listOf(it.value) }
+                    val multiHeaders = responseHead.headers.mapValues { listOf(it.value) }
                     if (settings.autoBypassCloudflare &&
-                        cloudflareBypassDetector.inspectResponse(hostHeader, response.statusCode, multiHeaders)
+                        cloudflareBypassDetector.inspectResponse(hostHeader, responseHead.statusCode, multiHeaders)
                     ) {
                         statsSink.recordBypassHost(
                             type = "CLOUDFLARE",
                             host = hostHeader,
                             appPackage = appPackage,
-                            reason = "Cloudflare response header/status ${response.statusCode}"
+                            reason = "Cloudflare response header/status ${responseHead.statusCode}"
                         )
                     }
 
-                    // Check streaming media bypass
-                    val contentType = getHeaderCI(response.headers, "Content-Type")
-                    val rangeHeader = getHeaderCI(request.headers, "Range")
-                    val isStreaming = certPinningBypassManager.isStreamingMedia(contentType, rangeHeader)
-
-                    var finalBody = response.body
-                    val finalHeaders = LinkedHashMap(response.headers)
-                    var imageRecompressed = false
-
-                    // HTML SRI stripping when LocalCDN is enabled
-                    if (settings.localCdnEnabled &&
-                        !isCloudflareRequestBypass &&
-                        response.statusCode == 200 &&
-                        contentType != null &&
-                        contentType.contains("text/html", ignoreCase = true) &&
-                        finalBody.isNotEmpty()
-                    ) {
-                        val contentEncoding = getHeaderCI(finalHeaders, "Content-Encoding")
-                        val isGzip = contentEncoding?.contains("gzip", ignoreCase = true) == true
-                        val plainHtmlBytes = if (isGzip) gunzipBytes(finalBody) else finalBody
-                        if (plainHtmlBytes != null) {
-                            val html = String(plainHtmlBytes, StandardCharsets.UTF_8)
-                            val strippedHtml = stripCdnIntegrityAttributes(html, localCdnEngine.cdnHosts())
-                            if (strippedHtml != html) {
-                                val updatedPlain = strippedHtml.toByteArray(StandardCharsets.UTF_8)
-                                val updatedBody = if (isGzip) gzipBytes(updatedPlain) else updatedPlain
-                                if (updatedBody != null) {
-                                    finalBody = updatedBody
-                                }
-                            }
-                        }
-                    }
-
-                    // Optional image recompression
-                    if (settings.imageRecompressionEnabled &&
-                        !isCloudflareRequestBypass &&
-                        !isStreaming &&
-                        response.statusCode == 200 &&
-                        contentType != null &&
-                        isRecompressibleImage(contentType) &&
-                        finalBody.size > MIN_IMAGE_RECOMPRESS_BYTES
-                    ) {
-                        val recompressed = recompressImage(finalBody, contentType)
-                        if (recompressed != null && recompressed.size < finalBody.size) {
-                            val saved = (finalBody.size - recompressed.size).toLong()
-                            finalBody = recompressed
-                            setHeaderCI(finalHeaders, "Content-Length", finalBody.size.toString())
-                            setHeaderCI(finalHeaders, "X-PourData-Image-Saved", saved.toString())
-                            imageRecompressed = true
-                            statsSink.recordEvent(
-                                appPackage = appPackage,
-                                host = hostHeader,
-                                path = path,
-                                action = "IMAGE_RECOMPRESSED",
-                                reason = contentType,
-                                bytesSaved = saved,
-                                requestsDelta = 1L
-                            )
-                        }
-                    }
-
+                    val finalHeaders = LinkedHashMap(responseHead.headers)
                     if (settings.dropQuicInDeepMode) {
                         removeHeaderCI(finalHeaders, "Alt-Svc")
                     }
 
-                    // Store in LocalResponseCache if cacheable
-                    if (settings.localResponseCacheEnabled &&
+                    val isBodiless = request.method.equals("HEAD", ignoreCase = true) ||
+                        responseHead.statusCode in 100..199 ||
+                        responseHead.statusCode == 204 ||
+                        responseHead.statusCode == 304
+
+                    if (isBodiless) {
+                        removeHeaderCI(finalHeaders, "Transfer-Encoding")
+                        setHeaderCI(finalHeaders, "Connection", clientConnectionHeader)
+                        writeHttpResponse(clientOut, responseHead.statusLine, finalHeaders, ByteArray(0))
+                        responseWritten = true
+                        recordResponseStats(
+                            isCloudflareRequestBypass = isCloudflareRequestBypass,
+                            imageRecompressed = false,
+                            headerOptEnabled = settings.headerOptimizationEnabled,
+                            appPackage = appPackage,
+                            hostHeader = hostHeader,
+                            path = path,
+                            method = request.method,
+                            statusCode = responseHead.statusCode
+                        )
+                        return@use
+                    }
+
+                    val contentType = getHeaderCI(responseHead.headers, "Content-Type")
+                    val rangeHeader = getHeaderCI(request.headers, "Range")
+                    val isStreaming = certPinningBypassManager.isStreamingMedia(contentType, rangeHeader)
+                    val isSse = contentType?.contains("text/event-stream", ignoreCase = true) == true
+                    val isChunked = responseHead.headers.entries.any {
+                        it.key.equals("Transfer-Encoding", ignoreCase = true) &&
+                            it.value.contains("chunked", ignoreCase = true)
+                    }
+                    val contentLength = getHeaderCI(responseHead.headers, "Content-Length")?.toLongOrNull()
+
+                    val needsHtmlSri = settings.localCdnEnabled &&
+                        !isCloudflareRequestBypass &&
+                        responseHead.statusCode == 200 &&
+                        contentType?.contains("text/html", ignoreCase = true) == true
+                    val needsImageRecompress = settings.imageRecompressionEnabled &&
                         !isCloudflareRequestBypass &&
                         !isStreaming &&
+                        responseHead.statusCode == 200 &&
+                        contentType != null &&
+                        isRecompressibleImage(contentType)
+                    val canCache = settings.localResponseCacheEnabled &&
+                        !isCloudflareRequestBypass &&
+                        !isStreaming &&
+                        !isSse &&
                         request.method.equals("GET", ignoreCase = true) &&
-                        response.statusCode == 200
-                    ) {
-                        responseCache.put(cacheKey, response.statusLine, finalHeaders, finalBody)
-                    }
+                        responseHead.statusCode == 200 &&
+                        contentLength != null &&
+                        contentLength in 1L..MAX_BUFFER_BODY_BYTES.toLong()
 
-                    removeHeaderCI(finalHeaders, "Transfer-Encoding")
-                    if (!request.method.equals("HEAD", ignoreCase = true) &&
-                        response.statusCode !in 100..199 &&
-                        response.statusCode != 204 &&
-                        response.statusCode != 304
-                    ) {
-                        setHeaderCI(finalHeaders, "Content-Length", finalBody.size.toString())
-                    }
-                    setHeaderCI(finalHeaders, "Connection", clientConnectionHeader)
-                    writeHttpResponse(clientOut, response.statusLine, finalHeaders, finalBody)
-                    responseWritten = true
+                    val shouldBuffer = !isStreaming &&
+                        !isSse &&
+                        (needsHtmlSri || needsImageRecompress || canCache) &&
+                        (contentLength == null || contentLength <= MAX_BUFFER_BODY_BYTES.toLong())
 
-                    if (isCloudflareRequestBypass) {
-                        statsSink.recordEvent(
-                            appPackage = appPackage,
-                            host = hostHeader,
-                            path = path,
-                            action = "BYPASSED",
-                            reason = "Cloudflare request challenge/cookie",
-                            requestsDelta = 1L
-                        )
-                    } else if (!imageRecompressed) {
-                        if (settings.headerOptimizationEnabled) {
-                            statsSink.recordEvent(
-                                appPackage = appPackage,
-                                host = hostHeader,
-                                path = path,
-                                action = "OPTIMIZED",
-                                reason = "${request.method} ${response.statusCode} (Save-Data)",
-                                requestsDelta = 1L,
-                                headersDelta = 1L
-                            )
+                    var imageRecompressed = false
+
+                    if (shouldBuffer) {
+                        val buffered = readBodyBounded(upIn, isChunked, contentLength, MAX_BUFFER_BODY_BYTES)
+                        if (!buffered.overflowed) {
+                            var finalBody = buffered.bytes
+
+                            // HTML SRI stripping when LocalCDN is enabled
+                            if (needsHtmlSri && finalBody.isNotEmpty()) {
+                                val contentEncoding = getHeaderCI(finalHeaders, "Content-Encoding")
+                                val isGzip = contentEncoding?.contains("gzip", ignoreCase = true) == true
+                                val plainHtmlBytes = if (isGzip) gunzipBytes(finalBody) else finalBody
+                                if (plainHtmlBytes != null) {
+                                    val html = String(plainHtmlBytes, StandardCharsets.UTF_8)
+                                    val strippedHtml = stripCdnIntegrityAttributes(html, localCdnEngine.cdnHosts())
+                                    if (strippedHtml != html) {
+                                        val updatedPlain = strippedHtml.toByteArray(StandardCharsets.UTF_8)
+                                        val updatedBody = if (isGzip) gzipBytes(updatedPlain) else updatedPlain
+                                        if (updatedBody != null) {
+                                            finalBody = updatedBody
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Optional image recompression
+                            if (needsImageRecompress &&
+                                contentType != null &&
+                                finalBody.size > MIN_IMAGE_RECOMPRESS_BYTES
+                            ) {
+                                val recompressed = recompressImage(finalBody, contentType)
+                                if (recompressed != null && recompressed.size < finalBody.size) {
+                                    val saved = (finalBody.size - recompressed.size).toLong()
+                                    finalBody = recompressed
+                                    setHeaderCI(finalHeaders, "Content-Length", finalBody.size.toString())
+                                    setHeaderCI(finalHeaders, "X-PourData-Image-Saved", saved.toString())
+                                    imageRecompressed = true
+                                    statsSink.recordEvent(
+                                        appPackage = appPackage,
+                                        host = hostHeader,
+                                        path = path,
+                                        action = "IMAGE_RECOMPRESSED",
+                                        reason = contentType,
+                                        bytesSaved = saved,
+                                        requestsDelta = 1L
+                                    )
+                                }
+                            }
+
+                            // Store in LocalResponseCache if cacheable
+                            if (settings.localResponseCacheEnabled &&
+                                !isCloudflareRequestBypass &&
+                                !isStreaming &&
+                                request.method.equals("GET", ignoreCase = true) &&
+                                responseHead.statusCode == 200 &&
+                                finalBody.size <= MAX_BUFFER_BODY_BYTES
+                            ) {
+                                responseCache.put(cacheKey, responseHead.statusLine, finalHeaders, finalBody)
+                            }
+
+                            removeHeaderCI(finalHeaders, "Transfer-Encoding")
+                            setHeaderCI(finalHeaders, "Content-Length", finalBody.size.toString())
+                            setHeaderCI(finalHeaders, "Connection", clientConnectionHeader)
+                            writeHttpResponse(clientOut, responseHead.statusLine, finalHeaders, finalBody)
+                            responseWritten = true
                         } else {
-                            statsSink.recordEvent(
-                                appPackage = appPackage,
-                                host = hostHeader,
-                                path = path,
-                                action = "PASSTHROUGH",
-                                reason = "${request.method} ${response.statusCode}",
-                                requestsDelta = 1L
-                            )
+                            // Overflowed bounded buffer -> flush headers + buffered prefix and stream remainder
+                            if (isChunked) {
+                                removeHeaderCI(finalHeaders, "Content-Length")
+                                setHeaderCI(finalHeaders, "Transfer-Encoding", "chunked")
+                                setHeaderCI(finalHeaders, "Connection", clientConnectionHeader)
+                                writeHttpResponseHead(clientOut, responseHead.statusLine, finalHeaders)
+                                responseWritten = true
+                                if (buffered.bytes.isNotEmpty()) {
+                                    writeChunkFrame(clientOut, buffered.bytes, buffered.bytes.size)
+                                }
+                                if (buffered.remainingCurrentChunk > 0) {
+                                    streamFixedBytesAsChunked(upIn, clientOut, buffered.remainingCurrentChunk.toLong())
+                                    readLine(upIn) // trailing CRLF after partial chunk
+                                }
+                                streamChunkedBody(upIn, clientOut)
+                            } else {
+                                removeHeaderCI(finalHeaders, "Transfer-Encoding")
+                                removeHeaderCI(finalHeaders, "Content-Length")
+                                setHeaderCI(finalHeaders, "Connection", "close")
+                                shouldCloseAfterResponse = true
+                                writeHttpResponseHead(clientOut, responseHead.statusLine, finalHeaders)
+                                responseWritten = true
+                                if (buffered.bytes.isNotEmpty()) {
+                                    clientOut.write(buffered.bytes)
+                                    clientOut.flush()
+                                }
+                                streamUntilEof(upIn, clientOut)
+                            }
+                        }
+                    } else {
+                        // Direct streaming (SSE, streaming media, large downloads, non-HTML/non-image)
+                        if (isSse) {
+                            try {
+                                sock.soTimeout = 0
+                            } catch (_: Exception) {
+                            }
+                        }
+                        when {
+                            isChunked -> {
+                                removeHeaderCI(finalHeaders, "Content-Length")
+                                setHeaderCI(finalHeaders, "Transfer-Encoding", "chunked")
+                                setHeaderCI(finalHeaders, "Connection", clientConnectionHeader)
+                                writeHttpResponseHead(clientOut, responseHead.statusLine, finalHeaders)
+                                clientOut.flush()
+                                responseWritten = true
+                                streamChunkedBody(upIn, clientOut)
+                            }
+                            contentLength != null && contentLength >= 0L -> {
+                                removeHeaderCI(finalHeaders, "Transfer-Encoding")
+                                setHeaderCI(finalHeaders, "Content-Length", contentLength.toString())
+                                setHeaderCI(finalHeaders, "Connection", clientConnectionHeader)
+                                writeHttpResponseHead(clientOut, responseHead.statusLine, finalHeaders)
+                                clientOut.flush()
+                                responseWritten = true
+                                streamFixedBytes(upIn, clientOut, contentLength)
+                            }
+                            else -> {
+                                removeHeaderCI(finalHeaders, "Transfer-Encoding")
+                                removeHeaderCI(finalHeaders, "Content-Length")
+                                setHeaderCI(finalHeaders, "Connection", "close")
+                                shouldCloseAfterResponse = true
+                                writeHttpResponseHead(clientOut, responseHead.statusLine, finalHeaders)
+                                clientOut.flush()
+                                responseWritten = true
+                                streamUntilEof(upIn, clientOut)
+                            }
                         }
                     }
+
+                    recordResponseStats(
+                        isCloudflareRequestBypass = isCloudflareRequestBypass,
+                        imageRecompressed = imageRecompressed,
+                        headerOptEnabled = settings.headerOptimizationEnabled,
+                        appPackage = appPackage,
+                        hostHeader = hostHeader,
+                        path = path,
+                        method = request.method,
+                        statusCode = responseHead.statusCode
+                    )
                 }
             } catch (_: Exception) {
                 try { upstreamSocket.close() } catch (_: Exception) {}
@@ -548,12 +670,110 @@ class HttpTrafficOptimizer(
         val body: ByteArray
     )
 
-    private data class HttpResponse(
+    private data class HttpResponseHead(
         val statusLine: String,
         val statusCode: Int,
-        val headers: Map<String, String>,
-        val body: ByteArray
+        val headers: Map<String, String>
     )
+
+    private data class BoundedBodyResult(
+        val bytes: ByteArray,
+        val overflowed: Boolean,
+        val remainingCurrentChunk: Int = 0
+    )
+
+    private fun recordResponseStats(
+        isCloudflareRequestBypass: Boolean,
+        imageRecompressed: Boolean,
+        headerOptEnabled: Boolean,
+        appPackage: String,
+        hostHeader: String,
+        path: String,
+        method: String,
+        statusCode: Int
+    ) {
+        if (isCloudflareRequestBypass) {
+            statsSink.recordEvent(
+                appPackage = appPackage,
+                host = hostHeader,
+                path = path,
+                action = "BYPASSED",
+                reason = "Cloudflare request challenge/cookie",
+                requestsDelta = 1L
+            )
+        } else if (!imageRecompressed) {
+            if (headerOptEnabled) {
+                statsSink.recordEvent(
+                    appPackage = appPackage,
+                    host = hostHeader,
+                    path = path,
+                    action = "OPTIMIZED",
+                    reason = "$method $statusCode (Save-Data)",
+                    requestsDelta = 1L,
+                    headersDelta = 1L
+                )
+            } else {
+                statsSink.recordEvent(
+                    appPackage = appPackage,
+                    host = hostHeader,
+                    path = path,
+                    action = "PASSTHROUGH",
+                    reason = "$method $statusCode",
+                    requestsDelta = 1L
+                )
+            }
+        }
+    }
+
+    private fun relayBidirectionalRaw(
+        clientIn: InputStream,
+        clientOut: OutputStream,
+        upIn: InputStream,
+        upOut: OutputStream,
+        upstreamSocket: Socket
+    ) {
+        val c2s = Thread {
+            val buf = ByteArray(STREAM_BUFFER_BYTES)
+            try {
+                while (true) {
+                    val n = clientIn.read(buf)
+                    if (n == -1) break
+                    if (n > 0) {
+                        upOut.write(buf, 0, n)
+                        upOut.flush()
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    upstreamSocket.shutdownOutput()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        c2s.start()
+
+        val buf = ByteArray(STREAM_BUFFER_BYTES)
+        try {
+            while (true) {
+                val n = upIn.read(buf)
+                if (n == -1) break
+                if (n > 0) {
+                    clientOut.write(buf, 0, n)
+                    clientOut.flush()
+                }
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            upstreamSocket.close()
+        } catch (_: Exception) {
+        }
+        try {
+            c2s.join(2_000)
+        } catch (_: InterruptedException) {
+        }
+    }
 
     private fun readHttpRequest(input: InputStream): HttpRequest? {
         val headerBlock = readHeaderBlock(input) ?: return null
@@ -585,7 +805,7 @@ class HttpTrafficOptimizer(
         return HttpRequest(parts[0], parts[1], parts[2], headers, body)
     }
 
-    private fun readHttpResponse(input: InputStream, requestMethod: String): HttpResponse? {
+    private fun readHttpResponseHead(input: InputStream): HttpResponseHead? {
         val headerBlock = readHeaderBlock(input) ?: return null
         val lines = headerBlock.split("\r\n")
         if (lines.isEmpty()) return null
@@ -600,26 +820,135 @@ class HttpTrafficOptimizer(
                 headers[line.substring(0, colon).trim()] = line.substring(colon + 1).trim()
             }
         }
+        return HttpResponseHead(statusLine, statusCode, headers)
+    }
 
-        val isBodiless = requestMethod.equals("HEAD", ignoreCase = true) ||
-            statusCode in 100..199 ||
-            statusCode == 204 ||
-            statusCode == 304
-
-        if (isBodiless) {
-            return HttpResponse(statusLine, statusCode, headers, ByteArray(0))
+    private fun readBodyBounded(
+        input: InputStream,
+        isChunked: Boolean,
+        contentLength: Long?,
+        maxBytes: Int
+    ): BoundedBodyResult {
+        val out = ByteArrayOutputStream()
+        if (isChunked) {
+            while (true) {
+                val sizeLine = readLine(input) ?: break
+                val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
+                if (chunkSize == 0) {
+                    while (true) {
+                        val trailer = readLine(input)
+                        if (trailer.isNullOrEmpty()) break
+                    }
+                    break
+                }
+                val spaceLeft = maxBytes - out.size()
+                if (chunkSize > spaceLeft) {
+                    if (spaceLeft > 0) {
+                        val partial = readFixedBytes(input, spaceLeft)
+                        out.write(partial)
+                    }
+                    return BoundedBodyResult(
+                        bytes = out.toByteArray(),
+                        overflowed = true,
+                        remainingCurrentChunk = chunkSize - maxOf(spaceLeft, 0)
+                    )
+                }
+                out.write(readFixedBytes(input, chunkSize))
+                readLine(input) // trailing CRLF
+            }
+            return BoundedBodyResult(bytes = out.toByteArray(), overflowed = false)
         }
 
-        val isChunked = headers.entries
-            .any { it.key.equals("Transfer-Encoding", ignoreCase = true) && it.value.contains("chunked", ignoreCase = true) }
-        val contentLength = getHeaderCI(headers, "Content-Length")?.toIntOrNull()
-
-        val body = when {
-            isChunked -> readChunkedBody(input)
-            contentLength != null && contentLength >= 0 -> readFixedBytes(input, contentLength)
-            else -> input.readBytes()
+        if (contentLength != null && contentLength >= 0L) {
+            val toRead = minOf(contentLength, maxBytes.toLong()).toInt()
+            val bytes = readFixedBytes(input, toRead)
+            return BoundedBodyResult(bytes = bytes, overflowed = contentLength > maxBytes.toLong())
         }
-        return HttpResponse(statusLine, statusCode, headers, body)
+
+        val buf = ByteArray(STREAM_BUFFER_BYTES)
+        while (true) {
+            val spaceLeft = maxBytes - out.size()
+            if (spaceLeft <= 0) {
+                val nextByte = input.read()
+                if (nextByte == -1) {
+                    return BoundedBodyResult(bytes = out.toByteArray(), overflowed = false)
+                }
+                out.write(nextByte)
+                return BoundedBodyResult(bytes = out.toByteArray(), overflowed = true)
+            }
+            val n = input.read(buf, 0, minOf(buf.size, spaceLeft))
+            if (n == -1) break
+            if (n > 0) out.write(buf, 0, n)
+        }
+        return BoundedBodyResult(bytes = out.toByteArray(), overflowed = false)
+    }
+
+    private fun streamFixedBytes(input: InputStream, output: OutputStream, length: Long) {
+        val buf = ByteArray(STREAM_BUFFER_BYTES)
+        var remaining = length
+        while (remaining > 0L) {
+            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+            val n = input.read(buf, 0, toRead)
+            if (n == -1) break
+            if (n > 0) {
+                output.write(buf, 0, n)
+                output.flush()
+                remaining -= n.toLong()
+            }
+        }
+    }
+
+    private fun streamFixedBytesAsChunked(input: InputStream, output: OutputStream, length: Long) {
+        val buf = ByteArray(STREAM_BUFFER_BYTES)
+        var remaining = length
+        while (remaining > 0L) {
+            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+            val n = input.read(buf, 0, toRead)
+            if (n == -1) break
+            if (n > 0) {
+                writeChunkFrame(output, buf, n)
+                remaining -= n.toLong()
+            }
+        }
+    }
+
+    private fun streamChunkedBody(input: InputStream, output: OutputStream) {
+        while (true) {
+            val sizeLine = readLine(input) ?: break
+            val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
+            if (chunkSize == 0) {
+                while (true) {
+                    val trailer = readLine(input)
+                    if (trailer.isNullOrEmpty()) break
+                }
+                output.write("0\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
+                output.flush()
+                break
+            }
+            streamFixedBytesAsChunked(input, output, chunkSize.toLong())
+            readLine(input) // trailing CRLF
+        }
+    }
+
+    private fun writeChunkFrame(output: OutputStream, data: ByteArray, length: Int) {
+        if (length <= 0) return
+        val header = "${length.toString(16)}\r\n".toByteArray(StandardCharsets.ISO_8859_1)
+        output.write(header)
+        output.write(data, 0, length)
+        output.write("\r\n".toByteArray(StandardCharsets.ISO_8859_1))
+        output.flush()
+    }
+
+    private fun streamUntilEof(input: InputStream, output: OutputStream) {
+        val buf = ByteArray(STREAM_BUFFER_BYTES)
+        while (true) {
+            val n = input.read(buf)
+            if (n == -1) break
+            if (n > 0) {
+                output.write(buf, 0, n)
+                output.flush()
+            }
+        }
     }
 
     private fun getHeaderCI(headers: Map<String, String>, name: String): String? {
@@ -728,11 +1057,10 @@ class HttpTrafficOptimizer(
         return baos.toString(StandardCharsets.ISO_8859_1.name())
     }
 
-    private fun writeHttpResponse(
+    private fun writeHttpResponseHead(
         out: OutputStream,
         statusLine: String,
-        headers: Map<String, String>,
-        body: ByteArray
+        headers: Map<String, String>
     ) {
         val headerText = buildString {
             append(statusLine).append("\r\n")
@@ -742,6 +1070,15 @@ class HttpTrafficOptimizer(
             append("\r\n")
         }
         out.write(headerText.toByteArray(StandardCharsets.ISO_8859_1))
+    }
+
+    private fun writeHttpResponse(
+        out: OutputStream,
+        statusLine: String,
+        headers: Map<String, String>,
+        body: ByteArray
+    ) {
+        writeHttpResponseHead(out, statusLine, headers)
         if (body.isNotEmpty()) {
             out.write(body)
         }
@@ -753,5 +1090,14 @@ class HttpTrafficOptimizer(
         private const val READ_TIMEOUT_MS = 20_000
         private const val MAX_HEADER_BYTES = 64 * 1024
         private const val MIN_IMAGE_RECOMPRESS_BYTES = 24 * 1024
+        private const val MAX_BUFFER_BODY_BYTES = 512 * 1024
+        private const val STREAM_BUFFER_BYTES = 8192
+
+        internal fun isWebSocketOrUpgradeRequest(headers: Map<String, String>): Boolean {
+            val upgrade = headers.entries.firstOrNull { it.key.equals("Upgrade", ignoreCase = true) }?.value
+            val connection = headers.entries.firstOrNull { it.key.equals("Connection", ignoreCase = true) }?.value
+            return !upgrade.isNullOrBlank() ||
+                (connection != null && connection.contains("upgrade", ignoreCase = true))
+        }
     }
 }

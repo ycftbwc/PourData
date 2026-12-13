@@ -16,11 +16,13 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 interface TrafficStatsSink {
@@ -52,7 +54,8 @@ class HttpTrafficOptimizer(
     private val responseCache: LocalResponseCache,
     private val settingsProvider: () -> AppSettings,
     private val statsSink: TrafficStatsSink,
-    private val protectSocket: (Socket) -> Boolean
+    private val protectSocket: (Socket) -> Boolean,
+    private val resolveAlternateIps: (String) -> List<InetAddress> = { emptyList() }
 ) {
 
     constructor(
@@ -63,7 +66,8 @@ class HttpTrafficOptimizer(
         responseCache: LocalResponseCache,
         settingsRepository: SettingsRepository,
         statsRepository: StatsRepository,
-        protectSocket: (Socket) -> Boolean
+        protectSocket: (Socket) -> Boolean,
+        resolveAlternateIps: (String) -> List<InetAddress> = { emptyList() }
     ) : this(
         cloudflareBypassDetector = cloudflareBypassDetector,
         certPinningBypassManager = certPinningBypassManager,
@@ -115,7 +119,8 @@ class HttpTrafficOptimizer(
                 statsRepository.recordBypassHost(type, host, appPackage, reason)
             }
         },
-        protectSocket = protectSocket
+        protectSocket = protectSocket,
+        resolveAlternateIps = resolveAlternateIps
     )
 
     private val headerOptimizer = HeaderOptimizer()
@@ -127,7 +132,8 @@ class HttpTrafficOptimizer(
         targetPort: Int,
         isTls: Boolean,
         appPackage: String,
-        upstreamIp: String = targetHost
+        upstreamIp: String = targetHost,
+        onUpgradeToRaw: (() -> Unit)? = null
     ): Int {
         var requestsProcessed = 0
         while (true) {
@@ -323,24 +329,49 @@ class HttpTrafficOptimizer(
                 removeHeaderCI(outboundHeaders, "Alt-Used")
             }
 
-            // 7. Forward upstream
-            val upstreamSocket = Socket()
+            // 7. Forward upstream (with Happy Eyeballs / alternate IP fallback)
+            val primaryIp = upstreamIp.ifBlank { targetHost }
+            val primaryIsV6 = primaryIp.contains(':')
+            val alternateIps = resolveAlternateIps(hostHeader)
+                .mapNotNull { it.hostAddress }
+                .filter { it.isNotBlank() && it != primaryIp }
+                .distinct()
+                .let { list ->
+                    if (primaryIsV6) list.sortedBy { if (it.contains(':')) 1 else 0 } else list
+                }
+            val candidateIps = listOf(primaryIp) + alternateIps
+
+            var upstreamSocket: Socket? = null
             var shouldCloseAfterResponse = clientWantsClose
             var responseWritten = false
             try {
-                if (!protectSocket(upstreamSocket)) {
-                    try { upstreamSocket.close() } catch (_: Exception) {}
+                var lastConnectError: Exception? = null
+                for ((idx, candidateIp) in candidateIps.withIndex()) {
+                    val candidateSock = Socket()
+                    try {
+                        if (!protectSocket(candidateSock)) {
+                            try { candidateSock.close() } catch (_: Exception) {}
+                            break
+                        }
+                        val timeout = if (idx == 0) FIRST_CONNECT_TIMEOUT_MS else CONNECT_TIMEOUT_MS
+                        candidateSock.connect(InetSocketAddress(candidateIp, targetPort), timeout)
+                        upstreamSocket = candidateSock
+                        break
+                    } catch (e: Exception) {
+                        lastConnectError = e
+                        try { candidateSock.close() } catch (_: Exception) {}
+                    }
+                }
+                val connectedSocket = upstreamSocket
+                if (connectedSocket == null) {
+                    if (lastConnectError != null) throw lastConnectError
                     break
                 }
-                upstreamSocket.connect(
-                    InetSocketAddress(upstreamIp.ifBlank { targetHost }, targetPort),
-                    CONNECT_TIMEOUT_MS
-                )
-                upstreamSocket.soTimeout = READ_TIMEOUT_MS
+                connectedSocket.soTimeout = READ_TIMEOUT_MS
 
                 val finalSocket: Socket = if (isTls) {
                     val sslSocket = (SSLSocketFactory.getDefault() as SSLSocketFactory)
-                        .createSocket(upstreamSocket, hostHeader, targetPort, true) as javax.net.ssl.SSLSocket
+                        .createSocket(connectedSocket, hostHeader, targetPort, true) as SSLSocket
                     val params = sslSocket.sslParameters
                     params.endpointIdentificationAlgorithm = "HTTPS"
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -350,7 +381,7 @@ class HttpTrafficOptimizer(
                     sslSocket.startHandshake()
                     sslSocket
                 } else {
-                    upstreamSocket
+                    connectedSocket
                 }
 
                 finalSocket.use { sock ->
@@ -371,7 +402,12 @@ class HttpTrafficOptimizer(
                     }
                     upOut.flush()
 
-                    val responseHead = readHttpResponseHead(upIn)
+                    var responseHead = readHttpResponseHead(upIn)
+                    while (responseHead != null && responseHead.statusCode in 100..199 && responseHead.statusCode != 101) {
+                        writeHttpResponseHead(clientOut, responseHead.statusLine, responseHead.headers)
+                        clientOut.flush()
+                        responseHead = readHttpResponseHead(upIn)
+                    }
                     if (responseHead == null) {
                         shouldCloseAfterResponse = true
                         return@use
@@ -394,6 +430,10 @@ class HttpTrafficOptimizer(
                         )
                         try {
                             sock.soTimeout = 0
+                        } catch (_: Exception) {
+                        }
+                        try {
+                            onUpgradeToRaw?.invoke()
                         } catch (_: Exception) {
                         }
                         relayBidirectionalRaw(clientIn, clientOut, upIn, upOut, sock)
@@ -622,7 +662,7 @@ class HttpTrafficOptimizer(
                     )
                 }
             } catch (_: Exception) {
-                try { upstreamSocket.close() } catch (_: Exception) {}
+                try { upstreamSocket?.close() } catch (_: Exception) {}
                 shouldCloseAfterResponse = true
             }
             if (!responseWritten && shouldCloseAfterResponse) {
@@ -746,7 +786,9 @@ class HttpTrafficOptimizer(
             } catch (_: Exception) {
             } finally {
                 try {
-                    upstreamSocket.shutdownOutput()
+                    if (upstreamSocket !is SSLSocket) {
+                        upstreamSocket.shutdownOutput()
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -1086,6 +1128,7 @@ class HttpTrafficOptimizer(
     }
 
     companion object {
+        private const val FIRST_CONNECT_TIMEOUT_MS = 5_000
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 20_000
         private const val MAX_HEADER_BYTES = 64 * 1024

@@ -1,6 +1,7 @@
 package com.pourdata.app.proxy
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -73,5 +74,25 @@ class RootCaInstallerTest {
         assertTrue(script.contains("/data/misc/user/*/cacerts-removed/\${HASH_BASE}.*"))
         assertTrue(script.contains("for _zname in zygote zygote64 webview_zygote"))
         assertTrue(script.contains("VERIFIED:\$HASH_NAME"))
+    }
+
+    @Test
+    fun buildInstallScript_includesDerUserStoreAndNamespaceTraversal() {
+        val script = RootCaInstaller.buildInstallScript("/tmp/ca.pem", "5d03d168.0", "/tmp/ca.der")
+        assertTrue(script.contains("DER_SRC='/tmp/ca.der'"))
+        assertTrue(script.contains("cacerts-added"))
+        assertTrue(script.contains("rm -f /data/misc/user/*/cacerts-added/\${HASH_BASE}.*"))
+        assertTrue(script.contains("[ -f \"\$_f\" ]"))
+        assertTrue(script.contains("ps -A"))
+        assertTrue(script.contains("/proc/*/ns/mnt"))
+    }
+
+    @Test
+    fun buildVerifyZygoteScript_respectsIncludeUserStoreFlag() {
+        val withUserStore = RootCaInstaller.buildVerifyZygoteScript("5d03d168.0", includeUserStore = true)
+        assertTrue(withUserStore.contains("/data/misc/user/0/cacerts-added/"))
+
+        val withoutUserStore = RootCaInstaller.buildVerifyZygoteScript("5d03d168.0", includeUserStore = false)
+        assertFalse(withoutUserStore.contains("/data/misc/user/0/cacerts-added/"))
     }
 }

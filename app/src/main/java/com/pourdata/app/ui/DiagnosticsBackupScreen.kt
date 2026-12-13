@@ -72,6 +72,7 @@ fun DiagnosticsBackupScreen(
     val rootCheckInProgress by viewModel.rootCheckInProgress.collectAsState()
     val rootInstallInProgress by viewModel.rootInstallInProgress.collectAsState()
     val rootInstallResult by viewModel.rootInstallResult.collectAsState()
+    val browserRestartFeedback by viewModel.browserRestartFeedback.collectAsState()
 
     LaunchedEffect(Unit) {
         viewModel.checkRootAvailability()
@@ -327,6 +328,32 @@ fun DiagnosticsBackupScreen(
                         },
                         fontWeight = FontWeight.SemiBold
                     )
+                }
+
+                if (rootAvailable == true && caCertInstalled) {
+                    OutlinedButton(
+                        onClick = { viewModel.restartBrowsers() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Restart Chrome / Browsers (Root)")
+                    }
+                    Text(
+                        text = "Chrome caches its CA store until restarted. Tap above if Chrome still shows ERR_CERT_AUTHORITY_INVALID.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (browserRestartFeedback != null) {
+                        Text(
+                            text = browserRestartFeedback!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (browserRestartFeedback!!.startsWith("Browsers")) {
+                                Color(0xFF2E7D32)
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            },
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }

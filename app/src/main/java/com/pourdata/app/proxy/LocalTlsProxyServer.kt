@@ -5,6 +5,7 @@ import com.pourdata.app.cloudflare.CertPinningBypassManager
 import com.pourdata.app.cloudflare.CloudflareBypassDetector
 import com.pourdata.app.data.SettingsRepository
 import com.pourdata.app.data.StatsRepository
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,7 +35,8 @@ class LocalTlsProxyServer(
     private val settingsRepository: SettingsRepository,
     private val statsRepository: StatsRepository,
     private val protectSocket: (Socket) -> Boolean,
-    private val isSystemCaVerified: () -> Boolean = { false }
+    private val isSystemCaVerified: () -> Boolean = { false },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     data class ConnectionMeta(
         val targetHost: String,
@@ -68,7 +70,7 @@ class LocalTlsProxyServer(
         serverSocket = ss
         val mitmSs = ServerSocket(0, 128, InetAddress.getByName("127.0.0.1"))
         mitmServerSocket = mitmSs
-        val coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val coroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher)
         scope = coroutineScope
 
         acceptJob = coroutineScope.launch {
@@ -260,9 +262,13 @@ class LocalTlsProxyServer(
                             client.shutdownOutput()
                         } catch (_: Exception) {
                         }
+                        try {
+                            bridge.close()
+                        } catch (_: Exception) {
+                        }
                     }
 
-                    t1.join(5_000)
+                    t1.join(250)
                 } catch (_: Exception) {
                 } finally {
                     try {
@@ -271,6 +277,10 @@ class LocalTlsProxyServer(
                     }
                 }
             } else if (TlsClientHelloInspector.isLikelyHttpPlaintext(peekBuf, peekLen)) {
+                try {
+                    client.soTimeout = CLIENT_IDLE_TIMEOUT_MS
+                } catch (_: Exception) {
+                }
                 httpTrafficOptimizer.handleHttpSession(
                     clientIn = pushbackIn,
                     clientOut = client.getOutputStream(),
@@ -316,6 +326,10 @@ class LocalTlsProxyServer(
                     sslSocket.sslParameters = params
                 }
                 sslSocket.startHandshake()
+                try {
+                    sock.soTimeout = CLIENT_IDLE_TIMEOUT_MS
+                } catch (_: Exception) {
+                }
 
                 requestsCompleted = httpTrafficOptimizer.handleHttpSession(
                     clientIn = sslSocket.inputStream,
@@ -324,7 +338,13 @@ class LocalTlsProxyServer(
                     targetPort = targetPort,
                     isTls = true,
                     appPackage = appPackage,
-                    upstreamIp = targetHost
+                    upstreamIp = targetHost,
+                    onUpgradeToRaw = {
+                        try {
+                            sock.soTimeout = 0
+                        } catch (_: Exception) {
+                        }
+                    }
                 )
             } catch (e: SSLHandshakeException) {
                 val caTrustConfirmed = isSystemCaVerified() || settings.caCertInstalledConfirmed
@@ -412,5 +432,6 @@ class LocalTlsProxyServer(
     companion object {
         private const val PEEK_BUFFER_SIZE = 16384 + 5
         private const val CONNECT_TIMEOUT_MS = 10_000
+        private const val CLIENT_IDLE_TIMEOUT_MS = 25_000
     }
 }

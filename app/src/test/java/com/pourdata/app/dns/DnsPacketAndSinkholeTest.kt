@@ -7,6 +7,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
 
 class DnsPacketAndSinkholeTest {
 
@@ -186,5 +187,85 @@ class DnsPacketAndSinkholeTest {
                 response.copyOfRange(12, response.size)
             )
         }
+    }
+
+    @Test
+    fun extractResolvedAddresses_parsesAAndAaaaAndSkipsNonAddressRecords() {
+        val rawQuery = DnsPacket.buildQuery("dual.example.com", qType = DnsPacket.TYPE_A, id = 0x1234)
+        val response = java.io.ByteArrayOutputStream().apply {
+            // Copy header (12 bytes) and question section
+            write(rawQuery)
+            // Answer 1: CNAME (type 5) pointing to pointer 0xC00C (2 bytes) - should be skipped
+            write(byteArrayOf(0xC0.toByte(), 0x0C))
+            write(byteArrayOf(0x00, 0x05)) // TYPE CNAME
+            write(byteArrayOf(0x00, 0x01)) // CLASS IN
+            write(byteArrayOf(0x00, 0x00, 0x00, 0x3C)) // TTL 60
+            write(byteArrayOf(0x00, 0x02)) // RDLENGTH 2
+            write(byteArrayOf(0xC0.toByte(), 0x0C)) // RDATA
+
+            // Answer 2: A (type 1) -> 93.184.216.34
+            write(byteArrayOf(0xC0.toByte(), 0x0C))
+            write(byteArrayOf(0x00, 0x01)) // TYPE A
+            write(byteArrayOf(0x00, 0x01)) // CLASS IN
+            write(byteArrayOf(0x00, 0x00, 0x00, 0x3C)) // TTL 60
+            write(byteArrayOf(0x00, 0x04)) // RDLENGTH 4
+            write(byteArrayOf(93, 184.toByte(), 216.toByte(), 34))
+
+            // Answer 3: AAAA (type 28) -> 2001:db8::1
+            write(byteArrayOf(0xC0.toByte(), 0x0C))
+            write(byteArrayOf(0x00, 0x1C)) // TYPE AAAA (28)
+            write(byteArrayOf(0x00, 0x01)) // CLASS IN
+            write(byteArrayOf(0x00, 0x00, 0x00, 0x3C)) // TTL 60
+            write(byteArrayOf(0x00, 0x10)) // RDLENGTH 16
+            write(
+                byteArrayOf(
+                    0x20, 0x01, 0x0d, 0xb8.toByte(), 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 1
+                )
+            )
+        }.toByteArray()
+
+        // Set QR=1 (0x8180) and ANCOUNT=3
+        response[2] = 0x81.toByte()
+        response[3] = 0x80.toByte()
+        response[6] = 0x00
+        response[7] = 0x03
+
+        val extracted = DnsPacket.extractResolvedAddresses(response)
+        assertNotNull(extracted)
+        val (qName, addresses) = extracted!!
+        assertEquals("dual.example.com", qName)
+        assertEquals(
+            listOf(
+                InetAddress.getByName("93.184.216.34"),
+                InetAddress.getByName("2001:db8::1")
+            ),
+            addresses
+        )
+    }
+
+    @Test
+    fun upstreamServers_ordersSystemDnsBeforeFallbackAndFiltersIpv6WhenDisabled() {
+        val forwarderIpv6Disabled = DnsUpstreamForwarder(
+            primaryDnsProvider = { "1.1.1.1" },
+            fallbackDns = "8.8.8.8",
+            systemDnsServersProvider = { listOf("192.168.1.1", "2001:4860:4860::8888") },
+            ipv6EnabledProvider = { false }
+        )
+        assertEquals(
+            listOf("1.1.1.1", "192.168.1.1", "8.8.8.8"),
+            forwarderIpv6Disabled.upstreamServers()
+        )
+
+        val forwarderIpv6Enabled = DnsUpstreamForwarder(
+            primaryDnsProvider = { "1.1.1.1" },
+            fallbackDns = "8.8.8.8",
+            systemDnsServersProvider = { listOf("192.168.1.1", "2001:4860:4860::8888") },
+            ipv6EnabledProvider = { true }
+        )
+        val serversWithIpv6 = forwarderIpv6Enabled.upstreamServers()
+        assertTrue(serversWithIpv6.indexOf("192.168.1.1") < serversWithIpv6.indexOf("8.8.8.8"))
+        assertTrue(serversWithIpv6.contains("2001:4860:4860::8888"))
+        assertTrue(serversWithIpv6.any { it.contains(":") })
     }
 }

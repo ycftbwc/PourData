@@ -11,14 +11,16 @@ import java.net.Socket
 class DnsUpstreamForwarder(
     private val primaryDnsProvider: () -> String,
     private val fallbackDns: String = "8.8.8.8",
-    private val timeoutMs: Int = 2500,
+    private val timeoutMs: Int = DEFAULT_TIMEOUT_MS,
     private val protectSocket: (DatagramSocket) -> Boolean = { true },
     private val protectTcpSocket: (Socket) -> Boolean = { true },
+    private val systemDnsServersProvider: () -> List<String> = { emptyList() },
+    private val ipv6EnabledProvider: () -> Boolean = { true },
 ) {
     constructor(
         primaryDns: String = "1.1.1.1",
         fallbackDns: String = "8.8.8.8",
-        timeoutMs: Int = 2500,
+        timeoutMs: Int = DEFAULT_TIMEOUT_MS,
         protectSocket: (DatagramSocket) -> Boolean = { true },
         protectTcpSocket: (Socket) -> Boolean = { true },
     ) : this(
@@ -29,10 +31,22 @@ class DnsUpstreamForwarder(
         protectTcpSocket = protectTcpSocket
     )
 
-    private fun upstreamServers(): List<String> {
+    internal fun upstreamServers(): List<String> {
+        val ipv6Enabled = ipv6EnabledProvider()
         val primary = primaryDnsProvider().trim().ifBlank { DEFAULT_PRIMARY_DNS }
-        return listOf(primary, fallbackDns, IPV6_PRIMARY_DNS, IPV6_FALLBACK_DNS)
+        val candidates = buildList {
+            add(primary)
+            addAll(systemDnsServersProvider())
+            add(fallbackDns)
+            if (ipv6Enabled) {
+                add(IPV6_PRIMARY_DNS)
+                add(IPV6_FALLBACK_DNS)
+            }
+        }
+        return candidates
+            .map { it.trim() }
             .filter { it.isNotBlank() }
+            .filter { ipv6Enabled || !it.contains(':') }
             .distinct()
     }
 
@@ -140,6 +154,7 @@ class DnsUpstreamForwarder(
 
     companion object {
         private const val DNS_PORT = 53
+        private const val DEFAULT_TIMEOUT_MS = 1_200
         private const val DEFAULT_PRIMARY_DNS = "1.1.1.1"
         private const val IPV6_PRIMARY_DNS = "2606:4700:4700::1111"
         private const val IPV6_FALLBACK_DNS = "2001:4860:4860::8888"

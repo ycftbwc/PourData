@@ -1,5 +1,6 @@
 package com.pourdata.app.vpn
 
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -7,6 +8,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetAddress
@@ -24,7 +26,8 @@ class TcpRelayManager(
     private val localProxyPortProvider: () -> Int = { 0 },
     private val registerProxyMeta: (clientPort: Int, targetHost: String, targetPort: Int, appPackage: String) -> Unit = { _, _, _, _ -> },
     private val shouldInterceptPort: (port: Int, appPackage: String, mitmBypass: Boolean) -> Boolean = { _, _, _ -> false },
-    private val handleTcpDnsQuery: (suspend (queryBytes: ByteArray, appPackage: String) -> ByteArray?)? = null
+    private val handleTcpDnsQuery: (suspend (queryBytes: ByteArray, appPackage: String) -> ByteArray?)? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     private data class SessionKey(
         val srcIp: String,
@@ -68,6 +71,7 @@ class TcpRelayManager(
         @Volatile var clientFinReceived: Boolean = false,
         @Volatile var pendingFinSeq: Long? = null,
         val outboundChannel: Channel<OutboundItem> = Channel(Channel.UNLIMITED),
+        val windowSignal: Channel<Unit> = Channel(Channel.CONFLATED),
         val outOfOrderSegments: MutableMap<Long, ByteArray> = HashMap(),
         val lastActivityMs: AtomicLong = AtomicLong(System.currentTimeMillis())
     )
@@ -80,6 +84,17 @@ class TcpRelayManager(
     }
 
     fun activeSessionCount(): Int = sessions.size
+
+    fun getSessionAppInfo(srcIp: String, srcPort: Int, dstIp: String, dstPort: Int): Pair<String, Boolean>? {
+        val session = sessions[SessionKey(srcIp, srcPort, dstIp, dstPort)] ?: return null
+        return session.appPackage to session.mitmBypass
+    }
+
+    fun getSessionAppInfo(packetInfo: IpPacketInfo): Pair<String, Boolean>? {
+        val srcIp = packetInfo.srcAddress.hostAddress ?: return null
+        val dstIp = packetInfo.dstAddress.hostAddress ?: return null
+        return getSessionAppInfo(srcIp, packetInfo.srcPort, dstIp, packetInfo.dstPort)
+    }
 
     fun handlePacket(
         packetInfo: IpPacketInfo,
@@ -114,6 +129,7 @@ class TcpRelayManager(
                 session.clientAck = packetInfo.tcpAck
             }
             session.clientWindowBytes = packetInfo.tcpWindow.toLong() shl session.clientWindowScale
+            session.windowSignal.trySend(Unit)
         }
 
         if (packetInfo.payloadLength > 0) {
@@ -203,7 +219,7 @@ class TcpRelayManager(
             return
         }
 
-        scope.launch(Dispatchers.IO) {
+        scope.launch(ioDispatcher) {
             val socket = Socket()
             try {
                 socket.tcpNoDelay = true
@@ -336,7 +352,7 @@ class TcpRelayManager(
     }
 
     private fun startRemoteWriter(session: TcpSession, socket: Socket) {
-        session.writerJob = scope.launch(Dispatchers.IO) {
+        session.writerJob = scope.launch(ioDispatcher) {
             try {
                 val out = socket.getOutputStream()
                 for (item in session.outboundChannel) {
@@ -378,7 +394,7 @@ class TcpRelayManager(
         session: TcpSession,
         dnsHandler: suspend (ByteArray, String) -> ByteArray?
     ) {
-        session.writerJob = scope.launch(Dispatchers.IO) {
+        session.writerJob = scope.launch(ioDispatcher) {
             val pending = ByteArrayOutputStream()
             try {
                 for (item in session.outboundChannel) {
@@ -457,15 +473,19 @@ class TcpRelayManager(
     }
 
     private suspend fun waitForClientWindow(session: TcpSession, nextChunkLen: Int) {
-        var waitedMs = 0L
-        while (session.state != TcpState.CLOSED && waitedMs < WINDOW_WAIT_TIMEOUT_MS) {
+        val deadline = System.currentTimeMillis() + WINDOW_WAIT_TIMEOUT_MS
+        while (session.state != TcpState.CLOSED) {
             val inFlight = (session.serverSeq - session.clientAck) and 0xFFFF_FFFFL
             val window = session.clientWindowBytes
             if (window > 0L && (inFlight == 0L || inFlight + nextChunkLen <= window)) {
                 return
             }
-            delay(WINDOW_POLL_DELAY_MS)
-            waitedMs += WINDOW_POLL_DELAY_MS
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0L) return
+            val waitMs = if (window > 0L) minOf(remaining, WINDOW_BOUNDED_WAIT_MS) else remaining
+            withTimeoutOrNull(waitMs) {
+                session.windowSignal.receiveCatching()
+            }
         }
     }
 
@@ -490,7 +510,7 @@ class TcpRelayManager(
     }
 
     private fun startRemoteReader(session: TcpSession, socket: Socket) {
-        session.readerJob = scope.launch(Dispatchers.IO) {
+        session.readerJob = scope.launch(ioDispatcher) {
             val buffer = ByteArray(MSS)
             try {
                 val input = socket.getInputStream()
@@ -600,6 +620,7 @@ class TcpRelayManager(
         session.readerJob?.cancel()
         session.writerJob?.cancel()
         session.outboundChannel.close()
+        session.windowSignal.close()
         if (sendRst) {
             val rst = IpPacketParser.buildTcpPacket(
                 ipVersion = session.ipVersion,
@@ -621,7 +642,7 @@ class TcpRelayManager(
     }
 
     private fun startReaper() {
-        reaperJob = scope.launch(Dispatchers.IO) {
+        reaperJob = scope.launch(ioDispatcher) {
             while (isActive) {
                 delay(REAPER_INTERVAL_MS)
                 val now = System.currentTimeMillis()
@@ -658,7 +679,7 @@ class TcpRelayManager(
         private const val VIRTUAL_DNS_IP = "10.215.173.2"
         private const val VIRTUAL_DNS_IPV6 = "fd00:1:fd00:1:fd00:1:fd00:2"
         private const val MAX_OUT_OF_ORDER_SEGMENTS = 64
-        private const val WINDOW_POLL_DELAY_MS = 5L
+        private const val WINDOW_BOUNDED_WAIT_MS = 50L
         private const val WINDOW_WAIT_TIMEOUT_MS = 1_500L
     }
 }

@@ -18,8 +18,10 @@ import com.pourdata.app.proxy.LocalTlsProxyServer
 import com.pourdata.app.proxy.RootCaInstaller
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -30,7 +32,9 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.Inet6Address
+import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 class PourDataVpnService : VpnService() {
 
@@ -61,7 +65,16 @@ class PourDataVpnService : VpnService() {
 
     private val appRulesCache = ConcurrentHashMap<String, AppRuleEntity>()
     private val udpFlowCache = ConcurrentHashMap<UdpFlowKey, UdpFlowDecision>()
+    private val resolvedHostIps = ConcurrentHashMap<String, List<InetAddress>>()
     private val writeLock = Any()
+
+    private var vpnIoDispatcher: ExecutorCoroutineDispatcher? = null
+
+    @Volatile
+    private var systemDnsServers: List<String> = emptyList()
+
+    @Volatile
+    private var ipv6Enabled: Boolean = false
 
     @Volatile
     private var isPaused: Boolean = false
@@ -155,7 +168,9 @@ class PourDataVpnService : VpnService() {
             }
         }
 
+        systemDnsServers = captureSystemDnsServers()
         val hasIpv6 = hasActiveIpv6Connectivity()
+        ipv6Enabled = hasIpv6
         val builder = Builder()
             .setSession("PourData")
             .setMtu(VPN_MTU)
@@ -199,15 +214,23 @@ class PourDataVpnService : VpnService() {
             return
         }
 
+        vpnIoDispatcher?.close()
+        val ioDispatcher = Executors.newCachedThreadPool().asCoroutineDispatcher()
+        vpnIoDispatcher = ioDispatcher
+
         val proxy = LocalTlsProxyServer(
             settingsRepository = container.settingsRepository,
             statsRepository = container.statsRepository,
             caCertificateManager = container.caCertificateManager,
             cloudflareBypassDetector = container.cloudflareBypassDetector,
             certPinningBypassManager = container.certPinningBypassManager,
-            httpTrafficOptimizer = container.createHttpTrafficOptimizer { socket -> protect(socket) },
+            httpTrafficOptimizer = container.createHttpTrafficOptimizer(
+                protectSocket = { socket -> protect(socket) },
+                resolveAlternateIps = { host -> resolvedHostIps[host.lowercase()] ?: emptyList() }
+            ),
             protectSocket = { socket -> protect(socket) },
-            isSystemCaVerified = { isSystemCaVerified }
+            isSystemCaVerified = { isSystemCaVerified },
+            ioDispatcher = ioDispatcher
         )
         proxy.start()
         localProxyServer = proxy
@@ -249,11 +272,15 @@ class PourDataVpnService : VpnService() {
         val input = FileInputStream(tunFd.fileDescriptor)
         val output = FileOutputStream(tunFd.fileDescriptor)
 
+        val ioDisp = vpnIoDispatcher ?: Dispatchers.IO
+
         val forwarder = DnsUpstreamForwarder(
             primaryDnsProvider = { container.settingsRepository.settings.value.upstreamDns.ifBlank { "1.1.1.1" } },
             fallbackDns = "8.8.8.8",
             protectSocket = { socket -> protect(socket) },
-            protectTcpSocket = { socket -> protect(socket) }
+            protectTcpSocket = { socket -> protect(socket) },
+            systemDnsServersProvider = { systemDnsServers },
+            ipv6EnabledProvider = { ipv6Enabled }
         )
 
         tcpRelayManager?.closeAll()
@@ -282,18 +309,20 @@ class PourDataVpnService : VpnService() {
                     forwarder = forwarder,
                     preferTcp = true
                 )
-            }
+            },
+            ioDispatcher = ioDisp
         )
         val udpRelay = UdpRelayManager(
             scope = serviceScope,
             protectSocket = { socket -> protect(socket) },
-            writeTunPacket = { pkt -> writeTunPacket(output, pkt) }
+            writeTunPacket = { pkt -> writeTunPacket(output, pkt) },
+            ioDispatcher = ioDisp
         )
         tcpRelayManager = tcpRelay
         udpRelayManager = udpRelay
 
         packetLoopJob?.cancel()
-        packetLoopJob = serviceScope.launch {
+        packetLoopJob = serviceScope.launch(ioDisp) {
             val buffer = ByteArray(VPN_MTU)
             while (isActive) {
                 val length = try {
@@ -309,6 +338,7 @@ class PourDataVpnService : VpnService() {
                 // For UDP packets, resolve UID & MITM bypass decision once per 5-tuple and cache it
                 // so intermittent AppUidResolver misses never flip a bypassed QUIC session mid-stream.
                 var cachedUdpDecision: UdpFlowDecision? = null
+                var cachedTcpSessionInfo: Pair<String, Boolean>? = null
                 val appPackage: String = if (packetInfo.protocol == PROTO_UDP) {
                     val srcIp = packetInfo.srcAddress.hostAddress ?: ""
                     val dstIp = packetInfo.dstAddress.hostAddress ?: ""
@@ -337,6 +367,22 @@ class PourDataVpnService : VpnService() {
                         udpFlowCache[flowKey] = decision
                         cachedUdpDecision = decision
                         resolvedPkg
+                    }
+                } else if (packetInfo.protocol == PROTO_TCP &&
+                    ((packetInfo.tcpFlags and TCP_SYN) == 0 || (packetInfo.tcpFlags and TCP_ACK) != 0)
+                ) {
+                    val existingInfo = tcpRelay.getSessionAppInfo(packetInfo)
+                    if (existingInfo != null) {
+                        cachedTcpSessionInfo = existingInfo
+                        existingInfo.first
+                    } else {
+                        appUidResolver.resolvePackageName(
+                            protocol = packetInfo.protocol,
+                            srcAddress = packetInfo.srcAddress,
+                            srcPort = packetInfo.srcPort,
+                            dstAddress = packetInfo.dstAddress,
+                            dstPort = packetInfo.dstPort
+                        )
                     }
                 } else {
                     appUidResolver.resolvePackageName(
@@ -374,12 +420,13 @@ class PourDataVpnService : VpnService() {
                             writeTunPacket(output, responsePacket)
                             continue
                         } else {
-                            serviceScope.launch {
+                            serviceScope.launch(ioDisp) {
                                 val upstreamResponse = forwarder.forwardUdpQuery(dnsPayload)
                                     ?: forwarder.forwardTcpQuery(dnsPayload)?.let {
                                         forwarder.clampResponseForUdp(it, query)
                                     }
                                 if (upstreamResponse != null) {
+                                    recordDnsAnswers(upstreamResponse)
                                     val responsePacket = IpPacketParser.buildUdpResponsePacket(packetInfo, upstreamResponse)
                                     writeTunPacket(output, responsePacket)
                                 }
@@ -441,8 +488,9 @@ class PourDataVpnService : VpnService() {
                 // Relay TCP & UDP traffic through protected sockets
                 when (packetInfo.protocol) {
                     PROTO_TCP -> {
-                        val mitmBypass = (appRule?.mitmBypass == true) ||
-                            container.certPinningBypassManager.shouldBypassTls(appPackage, null)
+                        val mitmBypass = cachedTcpSessionInfo?.second
+                            ?: ((appRule?.mitmBypass == true) ||
+                                container.certPinningBypassManager.shouldBypassTls(appPackage, null))
                         tcpRelay.handlePacket(packetInfo, buffer, appPackage, mitmBypass)
                     }
                     PROTO_UDP -> udpRelay.handlePacket(packetInfo, buffer)
@@ -497,12 +545,50 @@ class PourDataVpnService : VpnService() {
             val immediate = buildImmediateDnsResponse(query, appPackage, settings)
             if (immediate != null) return immediate
         }
-        return if (preferTcp) {
+        val response = if (preferTcp) {
             forwarder.forwardTcpQuery(dnsPayload) ?: forwarder.forwardUdpQuery(dnsPayload)
         } else {
             forwarder.forwardUdpQuery(dnsPayload) ?: forwarder.forwardTcpQuery(dnsPayload)?.let {
                 forwarder.clampResponseForUdp(it, query)
             }
+        }
+        if (response != null) {
+            recordDnsAnswers(response)
+        }
+        return response
+    }
+
+    private fun recordDnsAnswers(responseBytes: ByteArray) {
+        val (host, addrs) = DnsPacket.extractResolvedAddresses(responseBytes) ?: return
+        if (resolvedHostIps.size >= MAX_RESOLVED_HOST_IPS && !resolvedHostIps.containsKey(host)) {
+            val it = resolvedHostIps.keys.iterator()
+            var removed = 0
+            while (it.hasNext() && removed < MAX_RESOLVED_HOST_IPS / 4) {
+                it.next()
+                it.remove()
+                removed++
+            }
+        }
+        val existing = resolvedHostIps[host]
+        val merged = if (existing.isNullOrEmpty()) {
+            addrs.distinct()
+        } else {
+            (existing + addrs).distinct()
+        }
+        resolvedHostIps[host] = merged
+    }
+
+    private fun captureSystemDnsServers(): List<String> {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return emptyList()
+            val activeNetwork = cm.activeNetwork ?: return emptyList()
+            val linkProps = cm.getLinkProperties(activeNetwork) ?: return emptyList()
+            linkProps.dnsServers
+                .mapNotNull { it.hostAddress?.substringBefore('%') }
+                .filter { it.isNotBlank() && it != VIRTUAL_DNS_IPV4 && it != VIRTUAL_DNS_IPV6 }
+                .distinct()
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 
@@ -547,13 +633,19 @@ class PourDataVpnService : VpnService() {
             val linkProps = cm.getLinkProperties(activeNetwork) ?: return false
             val hasGlobalIpv6Addr = linkProps.linkAddresses.any { linkAddr ->
                 val addr = linkAddr.address
-                addr is Inet6Address &&
-                    !addr.isLinkLocalAddress &&
-                    !addr.isLoopbackAddress &&
-                    !addr.isMulticastAddress &&
-                    !addr.isAnyLocalAddress
+                if (addr !is Inet6Address ||
+                    addr.isLinkLocalAddress ||
+                    addr.isLoopbackAddress ||
+                    addr.isMulticastAddress ||
+                    addr.isAnyLocalAddress
+                ) {
+                    false
+                } else {
+                    val addrBytes = addr.address
+                    addrBytes.isNotEmpty() && (addrBytes[0].toInt() and 0xFE) != 0xFC
+                }
             }
-            if (hasGlobalIpv6Addr) return true
+            if (!hasGlobalIpv6Addr) return false
             linkProps.routes.any { route ->
                 route.isDefaultRoute && route.destination.address is Inet6Address
             }
@@ -633,10 +725,16 @@ class PourDataVpnService : VpnService() {
         udpRelayManager?.closeAll()
         udpRelayManager = null
         udpFlowCache.clear()
+        resolvedHostIps.clear()
+        systemDnsServers = emptyList()
+        ipv6Enabled = false
         isSystemCaVerified = false
 
         localProxyServer?.stop()
         localProxyServer = null
+
+        vpnIoDispatcher?.close()
+        vpnIoDispatcher = null
 
         try {
             vpnInterface?.close()
@@ -681,5 +779,6 @@ class PourDataVpnService : VpnService() {
         private const val VIRTUAL_DNS_IPV6 = "fd00:1:fd00:1:fd00:1:fd00:2"
         private const val UDP_FLOW_CACHE_TTL_MS = 120_000L
         private const val MAX_UDP_FLOW_CACHE_SIZE = 2048
+        private const val MAX_RESOLVED_HOST_IPS = 512
     }
 }

@@ -421,4 +421,120 @@ class HttpTrafficOptimizerTest {
         assertFalse(manager.isAutoPinRecordingAllowed("com.android.chrome", caTrustConfirmed = true))
         assertTrue(manager.isAutoPinRecordingAllowed("com.example.app", caTrustConfirmed = true))
     }
+
+    @Test
+    fun `100 Continue interim response does not abort reading 200 OK body`() {
+        val (optimizer, _) = createOptimizer()
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = thread {
+            server.accept().use { s ->
+                val inp = s.getInputStream()
+                val reqBuf = ByteArrayOutputStream()
+                while (true) {
+                    val b = inp.read()
+                    if (b == -1) break
+                    reqBuf.write(b)
+                    if (reqBuf.toString(StandardCharsets.ISO_8859_1.name()).endsWith("\r\n\r\n")) {
+                        break
+                    }
+                }
+                val out = s.getOutputStream()
+                out.write(
+                    ("HTTP/1.1 100 Continue\r\n\r\n" +
+                        "HTTP/1.1 200 OK\r\n" +
+                        "Content-Length: 5\r\n" +
+                        "Connection: close\r\n\r\n" +
+                        "HELLO").toByteArray(StandardCharsets.ISO_8859_1)
+                )
+                out.flush()
+            }
+        }
+
+        val req = ("POST /upload HTTP/1.1\r\n" +
+            "Host: 127.0.0.1\r\n" +
+            "Expect: 100-continue\r\n" +
+            "Content-Length: 0\r\n" +
+            "Connection: close\r\n\r\n").toByteArray(StandardCharsets.ISO_8859_1)
+        val clientOut = ByteArrayOutputStream()
+        val count = optimizer.handleHttpSession(
+            clientIn = ByteArrayInputStream(req),
+            clientOut = clientOut,
+            targetHost = "127.0.0.1",
+            targetPort = port,
+            isTls = false,
+            appPackage = "com.example.test"
+        )
+        serverThread.join(2000)
+        server.close()
+
+        assertEquals(1, count)
+        val rawResp = String(clientOut.toByteArray(), StandardCharsets.ISO_8859_1)
+        assertTrue(rawResp.contains("HTTP/1.1 200 OK"))
+        assertTrue(rawResp.endsWith("HELLO"))
+    }
+
+    @Test
+    fun `resolveAlternateIps fallback succeeds when primary upstreamIp is unreachable`() {
+        val cacheDir = Files.createTempDirectory("pourdata_cache_fallback_test").toFile()
+        tempDirs.add(cacheDir)
+        val statsSink = FakeTrafficStatsSink()
+        val optimizer = HttpTrafficOptimizer(
+            cloudflareBypassDetector = CloudflareBypassDetector(),
+            certPinningBypassManager = CertPinningBypassManager(),
+            localCdnEngine = LocalCdnEngine(AssetProvider { null }),
+            webFontFilter = WebFontFilter(),
+            responseCache = LocalResponseCache(cacheDir),
+            settingsProvider = { AppSettings() },
+            statsSink = statsSink,
+            protectSocket = { true },
+            resolveAlternateIps = { listOf(InetAddress.getByName("127.0.0.1")) }
+        )
+
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = thread {
+            server.accept().use { s ->
+                val inp = s.getInputStream()
+                val reqBuf = ByteArrayOutputStream()
+                while (true) {
+                    val b = inp.read()
+                    if (b == -1) break
+                    reqBuf.write(b)
+                    if (reqBuf.toString(StandardCharsets.ISO_8859_1.name()).endsWith("\r\n\r\n")) {
+                        break
+                    }
+                }
+                val out = s.getOutputStream()
+                out.write(
+                    ("HTTP/1.1 200 OK\r\n" +
+                        "Content-Length: 2\r\n" +
+                        "Connection: close\r\n\r\n" +
+                        "OK").toByteArray(StandardCharsets.ISO_8859_1)
+                )
+                out.flush()
+            }
+        }
+
+        val req = ("GET /hello HTTP/1.1\r\n" +
+            "Host: example.com\r\n" +
+            "Connection: close\r\n\r\n").toByteArray(StandardCharsets.ISO_8859_1)
+        val clientOut = ByteArrayOutputStream()
+        val count = optimizer.handleHttpSession(
+            clientIn = ByteArrayInputStream(req),
+            clientOut = clientOut,
+            targetHost = "example.com",
+            targetPort = port,
+            isTls = false,
+            appPackage = "com.example.test",
+            upstreamIp = "127.0.0.2"
+        )
+        serverThread.join(2000)
+        server.close()
+
+        assertEquals(1, count)
+        val rawResp = String(clientOut.toByteArray(), StandardCharsets.ISO_8859_1)
+        assertTrue(rawResp.contains("HTTP/1.1 200 OK"))
+        assertTrue(rawResp.endsWith("OK"))
+    }
 }

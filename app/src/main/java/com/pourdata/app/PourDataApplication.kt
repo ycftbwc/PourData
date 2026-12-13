@@ -23,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
+import java.net.InetAddress
 import java.net.Socket
 
 class PourDataContainer(context: Context) {
@@ -86,7 +87,8 @@ class PourDataContainer(context: Context) {
     }
 
     fun createHttpTrafficOptimizer(
-        protectSocket: (Socket) -> Boolean = { true }
+        protectSocket: (Socket) -> Boolean = { true },
+        resolveAlternateIps: (String) -> List<InetAddress> = { emptyList() }
     ): HttpTrafficOptimizer {
         return HttpTrafficOptimizer(
             cloudflareBypassDetector = cloudflareBypassDetector,
@@ -96,7 +98,8 @@ class PourDataContainer(context: Context) {
             responseCache = localResponseCache,
             settingsRepository = settingsRepository,
             statsRepository = statsRepository,
-            protectSocket = protectSocket
+            protectSocket = protectSocket,
+            resolveAlternateIps = resolveAlternateIps
         )
     }
 

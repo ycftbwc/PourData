@@ -119,6 +119,9 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
     private val _rootInstallResult = MutableStateFlow<RootCaInstaller.InstallResult?>(null)
     val rootInstallResult: StateFlow<RootCaInstaller.InstallResult?> = _rootInstallResult.asStateFlow()
 
+    private val _browserRestartFeedback = MutableStateFlow<String?>(null)
+    val browserRestartFeedback: StateFlow<String?> = _browserRestartFeedback.asStateFlow()
+
     init {
         refreshCaStatus()
         refreshPrivateDnsStatus()
@@ -279,6 +282,7 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
                             caCertInstalledConfirmed = true
                         )
                     }
+                    _userCaInstalled.value = container.caCertificateManager.isUserCaInstalled()
                     _systemCaInstalled.value = true
                     _caCertInstalled.value = true
                     refreshCaStatus()
@@ -290,6 +294,17 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
                 )
             } finally {
                 _rootInstallInProgress.value = false
+            }
+        }
+    }
+
+    fun restartBrowsers() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = RootCaInstaller.restartBrowsersWithRoot()
+            _browserRestartFeedback.value = if (ok) {
+                "Browsers force-stopped. Reopen Chrome/browsers to load the new CA."
+            } else {
+                "Failed to force-stop browsers via root."
             }
         }
     }

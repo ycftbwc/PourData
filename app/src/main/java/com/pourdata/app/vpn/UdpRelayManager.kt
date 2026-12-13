@@ -1,5 +1,6 @@
 package com.pourdata.app.vpn
 
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,7 +18,8 @@ import java.util.concurrent.atomic.AtomicLong
 class UdpRelayManager(
     private val scope: CoroutineScope,
     private val protectSocket: (DatagramSocket) -> Boolean,
-    private val writeTunPacket: (ByteArray) -> Unit
+    private val writeTunPacket: (ByteArray) -> Unit,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     private data class SessionKey(
         val srcIp: String,
@@ -86,7 +88,7 @@ class UdpRelayManager(
             return existing
         }
 
-        session.writerJob = scope.launch(Dispatchers.IO) {
+        session.writerJob = scope.launch(ioDispatcher) {
             try {
                 for (payload in session.outboundChannel) {
                     if (socket.isClosed) break
@@ -112,7 +114,7 @@ class UdpRelayManager(
             }
         }
 
-        session.readerJob = scope.launch(Dispatchers.IO) {
+        session.readerJob = scope.launch(ioDispatcher) {
             val buffer = ByteArray(MAX_UDP_PAYLOAD)
             var consecutiveErrors = 0
             try {
@@ -160,7 +162,7 @@ class UdpRelayManager(
     }
 
     private fun startReaper() {
-        reaperJob = scope.launch(Dispatchers.IO) {
+        reaperJob = scope.launch(ioDispatcher) {
             while (isActive) {
                 delay(REAPER_INTERVAL_MS)
                 val now = System.currentTimeMillis()

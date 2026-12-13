@@ -50,11 +50,31 @@ object RootCaInstaller {
         !result.timedOut && result.exitCode == 0 && result.output.contains("uid=0")
     }
 
-    suspend fun isInstalledInZygote(cert: X509Certificate): Boolean = withContext(Dispatchers.IO) {
+    suspend fun isInstalledInZygote(
+        cert: X509Certificate,
+        includeUserStore: Boolean = true
+    ): Boolean = withContext(Dispatchers.IO) {
         val filename = subjectHashOldFilename(cert)
-        val verifyScript = buildVerifyZygoteScript(filename)
+        val verifyScript = buildVerifyZygoteScript(filename, includeUserStore = includeUserStore)
         val result = runRootShell(verifyScript, ROOT_CHECK_TIMEOUT_SECONDS)
         !result.timedOut && result.exitCode == 0 && result.output.contains("VERIFIED:$filename")
+    }
+
+    suspend fun restartBrowsersWithRoot(): Boolean = withContext(Dispatchers.IO) {
+        val packages = listOf(
+            "com.android.chrome",
+            "com.chrome.beta",
+            "com.chrome.dev",
+            "com.chrome.canary",
+            "org.chromium.chrome",
+            "com.kiwibrowser.browser",
+            "com.brave.browser",
+            "com.microsoft.emmx",
+            "com.sec.android.app.sbrowser"
+        )
+        val script = packages.joinToString("\n") { "am force-stop $it 2>/dev/null || true" } + "\n"
+        val result = runRootShell(script, ROOT_CHECK_TIMEOUT_SECONDS)
+        !result.timedOut && result.exitCode == 0
     }
 
     suspend fun install(
@@ -64,9 +84,15 @@ object RootCaInstaller {
     ): InstallResult = withContext(Dispatchers.IO) {
         val filename = subjectHashOldFilename(cert)
         val cacheFile = File(context.cacheDir, "pourdata-ca-root-install.pem")
+        val derCacheFile = File(context.cacheDir, "pourdata-ca-root-install.der")
         try {
             cacheFile.writeText(pemContent, Charsets.US_ASCII)
-            val script = buildInstallScript(cacheFile.absolutePath, filename)
+            derCacheFile.writeBytes(cert.encoded)
+            val script = buildInstallScript(
+                certSourcePath = cacheFile.absolutePath,
+                filename = filename,
+                derSourcePath = derCacheFile.absolutePath
+            )
 
             val installRes = runRootShell(script, INSTALL_TIMEOUT_SECONDS)
             if (installRes.timedOut) {
@@ -85,7 +111,7 @@ object RootCaInstaller {
                 )
             }
 
-            val verifyScript = buildVerifyZygoteScript(filename)
+            val verifyScript = buildVerifyZygoteScript(filename, includeUserStore = true)
             val verifyRes = runRootShell(verifyScript, ROOT_CHECK_TIMEOUT_SECONDS)
             if (verifyRes.timedOut) {
                 return@withContext InstallResult(
@@ -95,7 +121,7 @@ object RootCaInstaller {
                 )
             }
             if (verifyRes.exitCode != 0 || !verifyRes.output.contains("VERIFIED:$filename")) {
-                val detail = verifyRes.output.ifEmpty { "file not found in system/zygote trust store" }
+                val detail = verifyRes.output.ifEmpty { "file not found in system/zygote/user trust store" }
                 return@withContext InstallResult(
                     success = false,
                     filename = filename,
@@ -106,7 +132,7 @@ object RootCaInstaller {
             InstallResult(
                 success = true,
                 filename = filename,
-                message = "Installed as system CA (until reboot). Force-stop and reopen Chrome/browsers so CertVerifierService picks up the new CA."
+                message = "Installed into System + User trust stores (until reboot). Restart Chrome/browsers so CertVerifierService picks up the new CA."
             )
         } catch (e: Exception) {
             InstallResult(
@@ -116,6 +142,7 @@ object RootCaInstaller {
             )
         } finally {
             runCatching { cacheFile.delete() }
+            runCatching { derCacheFile.delete() }
         }
     }
 
@@ -149,15 +176,22 @@ object RootCaInstaller {
         """.trimIndent()
     }
 
-    internal fun buildInstallScript(certSourcePath: String, filename: String): String {
+    internal fun buildInstallScript(
+        certSourcePath: String,
+        filename: String,
+        derSourcePath: String? = null
+    ): String {
         val escapedCachePath = certSourcePath.replace("'", "'\\''")
+        val escapedDerPath = (derSourcePath ?: "").replace("'", "'\\''")
         val hashBase = filename.removeSuffix(".0")
         val probeSnippet = buildProbeContextSnippet().prependIndent("            ")
         return """
             set -e
             export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
             CERT_SRC='$escapedCachePath'
+            DER_SRC='$escapedDerPath'
             CERT_TMP='/data/local/tmp/pourdata-ca.pem'
+            DER_TMP='/data/local/tmp/pourdata-ca.der'
             HASH_NAME='$filename'
             HASH_BASE='$hashBase'
             STAGE='/data/local/tmp/pd-ca-stage'
@@ -168,17 +202,28 @@ object RootCaInstaller {
             cleanup() {
               umount "${'$'}BIND_DIR" 2>/dev/null || true
               rmdir "${'$'}BIND_DIR" 2>/dev/null || true
-              rm -rf "${'$'}STAGE" "${'$'}CERT_TMP"
+              rm -rf "${'$'}STAGE" "${'$'}CERT_TMP" "${'$'}DER_TMP"
             }
             trap cleanup EXIT
 
-            # Remove any user-disabled tombstone entries for this CA hash
-            rm -f /data/misc/user/*/cacerts-removed/${'$'}{HASH_BASE}.* 2>/dev/null || true
+            # Remove stale user-added certs and any user-disabled tombstone entries for this CA hash
+            rm -f /data/misc/user/*/cacerts-added/${'$'}{HASH_BASE}.* /data/misc/user/*/cacerts-removed/${'$'}{HASH_BASE}.* 2>/dev/null || true
 
             cp "${'$'}CERT_SRC" "${'$'}CERT_TMP"
             chmod 644 "${'$'}CERT_TMP"
+            if [ -n "${'$'}DER_SRC" ] && [ -f "${'$'}DER_SRC" ]; then
+              cp "${'$'}DER_SRC" "${'$'}DER_TMP"
+              chmod 644 "${'$'}DER_TMP"
+            fi
 
 ${probeSnippet}
+            _user_line="${'$'}(ls -Zd "/data/misc/user/0/cacerts-added" 2>/dev/null || ls -Zd "/data/misc/user/0" 2>/dev/null || true)"
+            USER_CA_CTX="u:object_r:misc_user_data_file:s0"
+            for _tok in ${'$'}_user_line; do
+              case "${'$'}_tok" in
+                u:object_r:*) USER_CA_CTX="${'$'}_tok"; break ;;
+              esac
+            done
 
             SRC="${'$'}SYS_DIR"
             STAGE_CTX="${'$'}SYS_CTX"
@@ -189,7 +234,11 @@ ${probeSnippet}
 
             rm -rf "${'$'}STAGE"
             mkdir -p -m 755 "${'$'}STAGE"
-            cp "${'$'}SRC"/* "${'$'}STAGE"/
+            for _f in "${'$'}SRC"/*; do
+              if [ -f "${'$'}_f" ]; then
+                cp -f "${'$'}_f" "${'$'}STAGE"/
+              fi
+            done
             cp "${'$'}CERT_TMP" "${'$'}STAGE/${'$'}HASH_NAME"
             chown 0:0 "${'$'}STAGE" "${'$'}STAGE"/*
             chmod 755 "${'$'}STAGE"
@@ -290,16 +339,28 @@ ${probeSnippet}
                   done
                 done
 
+                _ps_out="${'$'}(ps -A -o pid=,ppid= 2>/dev/null || ps -e -o pid=,ppid= 2>/dev/null || ps -o pid=,ppid= 2>/dev/null || true)"
                 CHILD_PIDS=""
                 for _zp in ${'$'}ZYGOTE_PIDS; do
-                  _kids=${'$'}(ps -o pid=,ppid= 2>/dev/null | awk -v ppid="${'$'}_zp" '${'$'}2==ppid { print ${'$'}1 }')
+                  _kids=""
+                  if [ -n "${'$'}_ps_out" ]; then
+                    _kids=${'$'}(printf '%s\n' "${'$'}_ps_out" | awk -v ppid="${'$'}_zp" '${'$'}2==ppid { print ${'$'}1 }')
+                  fi
                   if [ -z "${'$'}_kids" ]; then
                     _kids=${'$'}(ps 2>/dev/null | awk -v ppid="${'$'}_zp" '${'$'}3==ppid { print ${'$'}2 }')
                   fi
                   CHILD_PIDS="${'$'}CHILD_PIDS ${'$'}_kids"
                 done
 
-                TARGET_PIDS="1 ${'$'}ZYGOTE_PIDS ${'$'}CHILD_PIDS"
+                PROC_PIDS=""
+                for _ns_path in /proc/[0-9]*/ns/mnt; do
+                  [ -e "${'$'}_ns_path" ] || continue
+                  _p="${'$'}{_ns_path#/proc/}"
+                  _p="${'$'}{_p%/ns/mnt}"
+                  PROC_PIDS="${'$'}PROC_PIDS ${'$'}_p"
+                done
+
+                TARGET_PIDS="1 ${'$'}ZYGOTE_PIDS ${'$'}CHILD_PIDS ${'$'}PROC_PIDS"
                 SEEN_NS=" ${'$'}(readlink /proc/self/ns/mnt 2>/dev/null || true) "
                 for _pid in ${'$'}TARGET_PIDS; do
                   [ -e "/proc/${'$'}_pid/ns/mnt" ] || continue
@@ -335,11 +396,43 @@ ${probeSnippet}
                 done
               fi
             fi
+
+            # 3. Populate Android User Trust Store (/data/misc/user/<uid>/cacerts-added/<hash>.0) for Chromium 115+
+            if [ -f "${'$'}DER_TMP" ]; then
+              USER_DIRS=""
+              for _ud in /data/misc/user/[0-9]*; do
+                if [ -d "${'$'}_ud" ]; then
+                  USER_DIRS="${'$'}USER_DIRS ${'$'}_ud"
+                fi
+              done
+              if [ -z "${'$'}USER_DIRS" ]; then
+                USER_DIRS="/data/misc/user/0"
+              fi
+              for _ud in ${'$'}USER_DIRS; do
+                _added_dir="${'$'}_ud/cacerts-added"
+                mkdir -p -m 755 "${'$'}_added_dir"
+                cp -f "${'$'}DER_TMP" "${'$'}_added_dir/${'$'}HASH_NAME"
+                chown 1000:1000 "${'$'}_added_dir" "${'$'}_added_dir/${'$'}HASH_NAME" 2>/dev/null || chown 0:1000 "${'$'}_added_dir" "${'$'}_added_dir/${'$'}HASH_NAME" 2>/dev/null || true
+                chmod 755 "${'$'}_added_dir"
+                chmod 644 "${'$'}_added_dir/${'$'}HASH_NAME"
+                restorecon -R "${'$'}_added_dir" 2>/dev/null || chcon -R "${'$'}USER_CA_CTX" "${'$'}_added_dir" 2>/dev/null || true
+              done
+            fi
         """.trimIndent() + "\n"
     }
 
-    internal fun buildVerifyZygoteScript(filename: String): String {
+    internal fun buildVerifyZygoteScript(
+        filename: String,
+        includeUserStore: Boolean = true
+    ): String {
         val hashBase = filename.removeSuffix(".0")
+        val userStoreCheck = if (includeUserStore) {
+            """
+            [ -f "/data/misc/user/0/cacerts-added/${'$'}HASH_NAME" ] || { echo "Missing in /data/misc/user/0/cacerts-added"; exit 1; }
+            """.trimIndent().prependIndent("            ")
+        } else {
+            ""
+        }
         return """
             export PATH=/system/bin:/system/xbin:/sbin:${'$'}PATH
             HASH_NAME='$filename'
@@ -378,6 +471,7 @@ ${probeSnippet}
                 [ -f "${'$'}APEX_DIR/${'$'}HASH_NAME" ] || { echo "Missing in ${'$'}APEX_DIR"; exit 1; }
               fi
             fi
+${userStoreCheck}
             echo "VERIFIED:${'$'}HASH_NAME"
         """.trimIndent() + "\n"
     }

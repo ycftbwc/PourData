@@ -1,6 +1,7 @@
 package com.pourdata.app.dns
 
 import java.io.ByteArrayOutputStream
+import java.net.InetAddress
 
 enum class SinkholeMode {
     ZERO_IP,
@@ -188,6 +189,74 @@ object DnsPacket {
         // Copy original question section
         out.write(query.rawBytes, HEADER_SIZE, query.questionEndOffset - HEADER_SIZE)
         return out.toByteArray()
+    }
+
+    fun extractResolvedAddresses(responseBytes: ByteArray, length: Int = responseBytes.size): Pair<String, List<InetAddress>>? {
+        if (length < HEADER_SIZE || length > responseBytes.size) return null
+        val flags = readUInt16(responseBytes, 2)
+        // Must be a response (QR=1) with NOERROR (RCODE=0)
+        if ((flags and 0x8000) == 0 || (flags and 0x000F) != 0) return null
+
+        val parsedQuery = parseQuery(responseBytes, length) ?: return null
+        val qdCount = parsedQuery.header.qdCount
+        val anCount = parsedQuery.header.anCount
+        if (anCount <= 0) return null
+
+        var offset = parsedQuery.questionEndOffset
+        // Skip any additional questions beyond the first
+        for (q in 1 until qdCount) {
+            offset = skipDnsName(responseBytes, offset, length)
+            if (offset < 0 || offset + 4 > length) return null
+            offset += 4
+        }
+
+        val addresses = ArrayList<InetAddress>(anCount)
+        for (i in 0 until anCount) {
+            offset = skipDnsName(responseBytes, offset, length)
+            if (offset < 0 || offset + 10 > length) break
+            val type = readUInt16(responseBytes, offset)
+            val rrClass = readUInt16(responseBytes, offset + 2)
+            // skip TTL (4 bytes)
+            val rdLength = readUInt16(responseBytes, offset + 8)
+            offset += 10
+            if (offset + rdLength > length) break
+
+            if (rrClass == CLASS_IN && ((type == TYPE_A && rdLength == 4) || (type == TYPE_AAAA && rdLength == 16))) {
+                try {
+                    val addrBytes = responseBytes.copyOfRange(offset, offset + rdLength)
+                    val addr = InetAddress.getByAddress(addrBytes)
+                    if (!addr.isAnyLocalAddress && !addr.isLoopbackAddress) {
+                        addresses.add(addr)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            offset += rdLength
+        }
+
+        val host = parsedQuery.question.name.trim().trimEnd('.').lowercase()
+        return if (host.isNotEmpty() && addresses.isNotEmpty()) host to addresses else null
+    }
+
+    private fun skipDnsName(data: ByteArray, startOffset: Int, length: Int): Int {
+        var offset = startOffset
+        var hops = 0
+        while (offset in 0 until length && hops < 128) {
+            val len = data[offset].toInt() and 0xFF
+            when {
+                len == 0 -> return offset + 1
+                (len and 0xC0) == 0xC0 -> {
+                    if (offset + 1 >= length) return -1
+                    return offset + 2
+                }
+                (len and 0xC0) != 0 -> return -1
+                else -> {
+                    offset += 1 + len
+                    hops++
+                }
+            }
+        }
+        return -1
     }
 
     private fun readUInt16(data: ByteArray, offset: Int): Int {

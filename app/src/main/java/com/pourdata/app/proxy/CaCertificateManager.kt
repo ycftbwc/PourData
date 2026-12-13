@@ -262,7 +262,8 @@ class CaCertificateManager(private val context: Context) {
                 extUtils.createSubjectKeyIdentifier(keyPair.public)
             )
 
-            val san = GeneralNames(GeneralName(GeneralName.dNSName, hostname))
+            val sanType = if (isIpLiteral(hostname)) GeneralName.iPAddress else GeneralName.dNSName
+            val san = GeneralNames(GeneralName(sanType, hostname))
             builder.addExtension(Extension.subjectAlternativeName, false, san)
 
             val signer = JcaContentSignerBuilder("SHA256WithRSAEncryption")
@@ -274,6 +275,13 @@ class CaCertificateManager(private val context: Context) {
             leafCache[hostname] = entry
             return entry
         }
+    }
+
+    private fun isIpLiteral(host: String): Boolean {
+        val h = host.trim().removePrefix("[").removeSuffix("]")
+        val ipv4Regex = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+        if (ipv4Regex.matches(h)) return true
+        return h.contains(':') && h.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
     }
 
     private fun generateRsaKeyPair(bits: Int): KeyPair {

@@ -1,6 +1,7 @@
 package com.pourdata.app.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SessionStatsTest {
@@ -22,5 +23,11 @@ class SessionStatsTest {
         )
         assertEquals(3L, updated.totalRequests)
         assertEquals(2L, updated.headersOptimized)
+    }
+
+    @Test
+    fun `default AppSettings enables localCdnAllowVersionFallback`() {
+        val defaults = AppSettings()
+        assertTrue(defaults.localCdnAllowVersionFallback)
     }
 }

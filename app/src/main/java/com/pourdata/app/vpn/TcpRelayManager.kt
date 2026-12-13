@@ -3,6 +3,7 @@ package com.pourdata.app.vpn
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -18,7 +19,10 @@ class TcpRelayManager(
     private val scope: CoroutineScope,
     private val protectSocket: (Socket) -> Boolean,
     private val writeTunPacket: (ByteArray) -> Unit,
-    private val upstreamDnsProvider: () -> String = { "1.1.1.1" }
+    private val upstreamDnsProvider: () -> String = { "1.1.1.1" },
+    private val localProxyPortProvider: () -> Int = { 0 },
+    private val registerProxyMeta: (clientPort: Int, targetHost: String, targetPort: Int, appPackage: String) -> Unit = { _, _, _, _ -> },
+    private val shouldInterceptPort: (port: Int, appPackage: String, mitmBypass: Boolean) -> Boolean = { _, _, _ -> false }
 ) {
     private data class SessionKey(
         val srcIp: String,
@@ -34,6 +38,11 @@ class TcpRelayManager(
         CLOSED
     }
 
+    private sealed class OutboundItem {
+        class Data(val bytes: ByteArray) : OutboundItem()
+        object ShutdownOutput : OutboundItem()
+    }
+
     private class TcpSession(
         val key: SessionKey,
         val ipVersion: Int,
@@ -41,12 +50,17 @@ class TcpRelayManager(
         val clientPort: Int,
         val serverAddress: InetAddress,
         val serverPort: Int,
+        val appPackage: String,
+        val mitmBypass: Boolean,
         @Volatile var state: TcpState,
         @Volatile var clientSeq: Long,
         @Volatile var serverSeq: Long,
         @Volatile var clientWindow: Int,
         @Volatile var socket: Socket? = null,
         @Volatile var readerJob: Job? = null,
+        @Volatile var writerJob: Job? = null,
+        val outboundChannel: Channel<OutboundItem> = Channel(Channel.UNLIMITED),
+        val outOfOrderSegments: MutableMap<Long, ByteArray> = HashMap(),
         val lastActivityMs: AtomicLong = AtomicLong(System.currentTimeMillis())
     )
 
@@ -59,7 +73,12 @@ class TcpRelayManager(
 
     fun activeSessionCount(): Int = sessions.size
 
-    fun handlePacket(packetInfo: IpPacketInfo, rawPacket: ByteArray) {
+    fun handlePacket(
+        packetInfo: IpPacketInfo,
+        rawPacket: ByteArray,
+        appPackage: String = "unknown",
+        mitmBypass: Boolean = false
+    ) {
         val srcIp = packetInfo.srcAddress.hostAddress ?: return
         val dstIp = packetInfo.dstAddress.hostAddress ?: return
         val key = SessionKey(srcIp, packetInfo.srcPort, dstIp, packetInfo.dstPort)
@@ -71,7 +90,7 @@ class TcpRelayManager(
         }
 
         if ((flags and TCP_SYN) != 0 && (flags and TCP_ACK) == 0) {
-            handleSyn(key, packetInfo)
+            handleSyn(key, packetInfo, appPackage, mitmBypass)
             return
         }
 
@@ -90,12 +109,37 @@ class TcpRelayManager(
         }
     }
 
-    private fun handleSyn(key: SessionKey, packetInfo: IpPacketInfo) {
+    private fun handleSyn(
+        key: SessionKey,
+        packetInfo: IpPacketInfo,
+        appPackage: String,
+        mitmBypass: Boolean
+    ) {
+        val expectedClientSeq = (packetInfo.tcpSeq + 1L) and 0xFFFF_FFFFL
+        val existing = sessions[key]
+        if (existing != null && existing.state != TcpState.CLOSED && existing.clientSeq == expectedClientSeq) {
+            if (existing.state == TcpState.ESTABLISHED) {
+                val synAck = IpPacketParser.buildTcpPacket(
+                    ipVersion = existing.ipVersion,
+                    srcAddress = existing.serverAddress,
+                    dstAddress = existing.clientAddress,
+                    srcPort = existing.serverPort,
+                    dstPort = existing.clientPort,
+                    seq = (existing.serverSeq - 1L) and 0xFFFF_FFFFL,
+                    ack = existing.clientSeq,
+                    flags = TCP_SYN or TCP_ACK,
+                    window = DEFAULT_WINDOW,
+                    mss = MSS
+                )
+                writeTunPacket(synAck)
+            }
+            return
+        }
+
         // Close any stale session with the same 4-tuple
         sessions.remove(key)?.let { closeSession(it, sendRst = false) }
 
         val initialServerSeq = Random.nextLong(1_000_000L, 2_000_000_000L)
-        val expectedClientSeq = (packetInfo.tcpSeq + 1L) and 0xFFFF_FFFFL
 
         val session = TcpSession(
             key = key,
@@ -104,6 +148,8 @@ class TcpRelayManager(
             clientPort = packetInfo.srcPort,
             serverAddress = packetInfo.dstAddress,
             serverPort = packetInfo.dstPort,
+            appPackage = appPackage,
+            mitmBypass = mitmBypass,
             state = TcpState.SYN_RECEIVED,
             clientSeq = expectedClientSeq,
             serverSeq = initialServerSeq,
@@ -115,15 +161,29 @@ class TcpRelayManager(
             val socket = Socket()
             try {
                 socket.tcpNoDelay = true
-                if (!protectSocket(socket)) {
-                    throw IOException("Failed to protect TCP socket")
-                }
-                val targetAddress = if (packetInfo.dstAddress.hostAddress == VIRTUAL_DNS_IP && packetInfo.dstPort == PORT_DNS) {
-                    InetAddress.getByName(upstreamDnsProvider().ifBlank { "1.1.1.1" })
+                val proxyPort = localProxyPortProvider()
+                if (shouldInterceptPort(packetInfo.dstPort, appPackage, mitmBypass) && proxyPort > 0) {
+                    val loopback = InetAddress.getByName("127.0.0.1")
+                    socket.bind(InetSocketAddress(loopback, 0))
+                    registerProxyMeta(
+                        socket.localPort,
+                        packetInfo.dstAddress.hostAddress ?: "",
+                        packetInfo.dstPort,
+                        appPackage
+                    )
+                    socket.connect(InetSocketAddress(loopback, proxyPort), CONNECT_TIMEOUT_MS)
                 } else {
-                    packetInfo.dstAddress
+                    if (!protectSocket(socket)) {
+                        throw IOException("Failed to protect TCP socket")
+                    }
+                    val dstHost = packetInfo.dstAddress.hostAddress
+                    val targetAddress = if ((dstHost == VIRTUAL_DNS_IP || dstHost == VIRTUAL_DNS_IPV6) && packetInfo.dstPort == PORT_DNS) {
+                        InetAddress.getByName(upstreamDnsProvider().ifBlank { "1.1.1.1" })
+                    } else {
+                        packetInfo.dstAddress
+                    }
+                    socket.connect(InetSocketAddress(targetAddress, packetInfo.dstPort), CONNECT_TIMEOUT_MS)
                 }
-                socket.connect(InetSocketAddress(targetAddress, packetInfo.dstPort), CONNECT_TIMEOUT_MS)
 
                 if (sessions[key] !== session) {
                     socket.close()
@@ -150,6 +210,7 @@ class TcpRelayManager(
                 session.serverSeq = (session.serverSeq + 1L) and 0xFFFF_FFFFL
                 writeTunPacket(synAck)
 
+                startRemoteWriter(session, socket)
                 startRemoteReader(session, socket)
             } catch (_: Exception) {
                 try {
@@ -164,50 +225,73 @@ class TcpRelayManager(
     }
 
     private fun handlePayload(session: TcpSession, packetInfo: IpPacketInfo, rawPacket: ByteArray) {
-        val socket = session.socket ?: return
+        if (session.socket == null) return
         val seq = packetInfo.tcpSeq
-        val expected = session.clientSeq
         val payloadLen = packetInfo.payloadLength
 
-        // Handle duplicate/retransmitted packets cleanly
-        val diff = ((seq - expected) and 0xFFFF_FFFFL).let {
-            if (it > 0x7FFF_FFFFL) it - 0x1_0000_0000L else it
-        }
-        if (diff < 0) {
-            // Already received some or all of these bytes
-            val alreadyReceived = (-diff).toInt()
-            if (alreadyReceived >= payloadLen) {
-                // Pure retransmission: re-ACK current expected seq
+        synchronized(session) {
+            val expected = session.clientSeq
+            val diff = ((seq - expected) and 0xFFFF_FFFFL).let {
+                if (it > 0x7FFF_FFFFL) it - 0x1_0000_0000L else it
+            }
+            if (diff < 0) {
+                val alreadyReceived = (-diff).toInt()
+                if (alreadyReceived >= payloadLen) {
+                    sendAck(session)
+                    return
+                }
+                val newOffset = packetInfo.payloadOffset + alreadyReceived
+                val newLen = payloadLen - alreadyReceived
+                val newBytes = rawPacket.copyOfRange(newOffset, newOffset + newLen)
+                session.clientSeq = (expected + newLen) and 0xFFFF_FFFFL
+                session.outboundChannel.trySend(OutboundItem.Data(newBytes))
+                drainOutOfOrderSegments(session)
                 sendAck(session)
                 return
             }
-            val newOffset = packetInfo.payloadOffset + alreadyReceived
-            val newLen = payloadLen - alreadyReceived
-            val newBytes = rawPacket.copyOfRange(newOffset, newOffset + newLen)
-            session.clientSeq = (expected + newLen) and 0xFFFF_FFFFL
-            writeToRemote(session, socket, newBytes)
-            sendAck(session)
-            return
-        }
 
-        if (diff > 0) {
-            // Out-of-order future packet; ACK what we expect
-            sendAck(session)
-            return
-        }
+            if (diff > 0) {
+                if (session.outOfOrderSegments.size < MAX_OUT_OF_ORDER_SEGMENTS && !session.outOfOrderSegments.containsKey(seq)) {
+                    session.outOfOrderSegments[seq] = rawPacket.copyOfRange(
+                        packetInfo.payloadOffset,
+                        packetInfo.payloadOffset + payloadLen
+                    )
+                }
+                sendAck(session)
+                return
+            }
 
-        val payload = rawPacket.copyOfRange(packetInfo.payloadOffset, packetInfo.payloadOffset + payloadLen)
-        session.clientSeq = (expected + payloadLen) and 0xFFFF_FFFFL
-        writeToRemote(session, socket, payload)
-        sendAck(session)
+            val payload = rawPacket.copyOfRange(packetInfo.payloadOffset, packetInfo.payloadOffset + payloadLen)
+            session.clientSeq = (expected + payloadLen) and 0xFFFF_FFFFL
+            session.outboundChannel.trySend(OutboundItem.Data(payload))
+            drainOutOfOrderSegments(session)
+            sendAck(session)
+        }
     }
 
-    private fun writeToRemote(session: TcpSession, socket: Socket, data: ByteArray) {
-        scope.launch(Dispatchers.IO) {
+    private fun drainOutOfOrderSegments(session: TcpSession) {
+        while (true) {
+            val nextSeg = session.outOfOrderSegments.remove(session.clientSeq) ?: break
+            session.clientSeq = (session.clientSeq + nextSeg.size) and 0xFFFF_FFFFL
+            session.outboundChannel.trySend(OutboundItem.Data(nextSeg))
+        }
+    }
+
+    private fun startRemoteWriter(session: TcpSession, socket: Socket) {
+        session.writerJob = scope.launch(Dispatchers.IO) {
             try {
                 val out = socket.getOutputStream()
-                out.write(data)
-                out.flush()
+                for (item in session.outboundChannel) {
+                    when (item) {
+                        is OutboundItem.Data -> {
+                            out.write(item.bytes)
+                            out.flush()
+                        }
+                        is OutboundItem.ShutdownOutput -> {
+                            socket.shutdownOutput()
+                        }
+                    }
+                }
             } catch (_: IOException) {
                 if (sessions.remove(session.key, session)) {
                     closeSession(session, sendRst = true)
@@ -224,11 +308,7 @@ class TcpRelayManager(
             session.clientSeq = finSeq
         }
         sendAck(session)
-
-        try {
-            session.socket?.shutdownOutput()
-        } catch (_: IOException) {
-        }
+        session.outboundChannel.trySend(OutboundItem.ShutdownOutput)
     }
 
     private fun startRemoteReader(session: TcpSession, socket: Socket) {
@@ -260,8 +340,10 @@ class TcpRelayManager(
                     }
                     if (read > 0) {
                         session.lastActivityMs.set(System.currentTimeMillis())
-                        if (session.clientWindow == 0) {
+                        var waitedMs = 0L
+                        while (isActive && session.clientWindow <= 0 && waitedMs < 1500L) {
                             delay(10L)
+                            waitedMs += 10L
                         }
                         val chunk = buffer.copyOf(read)
                         val pshAck = IpPacketParser.buildTcpPacket(
@@ -321,6 +403,8 @@ class TcpRelayManager(
     private fun closeSession(session: TcpSession, sendRst: Boolean) {
         session.state = TcpState.CLOSED
         session.readerJob?.cancel()
+        session.writerJob?.cancel()
+        session.outboundChannel.close()
         if (sendRst) {
             val rst = IpPacketParser.buildTcpPacket(
                 ipVersion = session.ipVersion,
@@ -377,5 +461,7 @@ class TcpRelayManager(
         private const val CLOSING_TIMEOUT_MS = 60_000L
         private const val ESTABLISHED_TIMEOUT_MS = 300_000L
         private const val VIRTUAL_DNS_IP = "10.215.173.2"
+        private const val VIRTUAL_DNS_IPV6 = "fd00:1:fd00:1:fd00:1:fd00:2"
+        private const val MAX_OUT_OF_ORDER_SEGMENTS = 64
     }
 }

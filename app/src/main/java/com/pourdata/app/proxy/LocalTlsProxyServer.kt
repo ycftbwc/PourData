@@ -1,5 +1,6 @@
 package com.pourdata.app.proxy
 
+import android.os.Build
 import com.pourdata.app.cloudflare.CertPinningBypassManager
 import com.pourdata.app.cloudflare.CloudflareBypassDetector
 import com.pourdata.app.data.SettingsRepository
@@ -11,6 +12,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.PushbackInputStream
@@ -18,7 +20,9 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
 import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 
@@ -143,6 +147,7 @@ class LocalTlsProxyServer(
             }
 
             if (helloInfo.isTls) {
+                var requestsCompleted = 0
                 try {
                     val sslContext = caCertificateManager.createServerSslContext(sni)
                     val sslSocket = sslContext.socketFactory.createSocket(
@@ -152,9 +157,14 @@ class LocalTlsProxyServer(
                         true
                     ) as SSLSocket
                     sslSocket.useClientMode = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val params = sslSocket.sslParameters
+                        params.applicationProtocols = arrayOf("http/1.1")
+                        sslSocket.sslParameters = params
+                    }
                     sslSocket.startHandshake()
 
-                    httpTrafficOptimizer.handleHttpSession(
+                    requestsCompleted = httpTrafficOptimizer.handleHttpSession(
                         clientIn = sslSocket.inputStream,
                         clientOut = sslSocket.outputStream,
                         targetHost = sni,
@@ -174,11 +184,9 @@ class LocalTlsProxyServer(
                         )
                     }
                 } catch (e: Exception) {
-                    val alertDesc = TlsClientHelloInspector.parseTlsAlertDescription(peekBuf, peekLen)
-                    if (settings.autoBypassCertPinning &&
-                        (alertDesc != null && certPinningBypassManager.isPinningTlsAlert(alertDesc))
-                    ) {
-                        val reason = "TLS alert $alertDesc"
+                    val isPinningError = e is SSLException || e is EOFException || e is SocketException
+                    if (settings.autoBypassCertPinning && requestsCompleted == 0 && isPinningError) {
+                        val reason = e.message ?: e::class.java.simpleName
                         certPinningBypassManager.recordPinningFailure(appPackage, sni, reason)
                         statsRepository.recordBypassHost(
                             type = "CERT_PINNING",
@@ -218,7 +226,7 @@ class LocalTlsProxyServer(
     ) {
         val upstream = Socket()
         try {
-            protectSocket(upstream)
+            if (!protectSocket(upstream)) return
             upstream.connect(InetSocketAddress(targetHost, targetPort), CONNECT_TIMEOUT_MS)
             upstream.use { up ->
                 val upIn = up.getInputStream()

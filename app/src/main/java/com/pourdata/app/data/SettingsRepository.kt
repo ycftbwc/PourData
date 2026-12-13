@@ -13,7 +13,7 @@ data class AppSettings(
     val blockDohDot: Boolean = false,
     val headerOptimizationEnabled: Boolean = true,
     val localCdnEnabled: Boolean = true,
-    val localCdnAllowVersionFallback: Boolean = false,
+    val localCdnAllowVersionFallback: Boolean = true,
     val webFontDropperEnabled: Boolean = true,
     val keepIconFonts: Boolean = true,
     val urlParamStripperEnabled: Boolean = true,
@@ -94,13 +94,23 @@ class SettingsRepository(context: Context) {
 
     private fun loadFromPrefs(): AppSettings {
         val defaults = AppSettings()
+        val prefsVersion = prefs.getInt(KEY_PREFS_VERSION, 1)
+        val allowFallback = if (prefsVersion < CURRENT_PREFS_VERSION) {
+            prefs.edit()
+                .putBoolean(KEY_LOCAL_CDN_ALLOW_VERSION_FALLBACK, true)
+                .putInt(KEY_PREFS_VERSION, CURRENT_PREFS_VERSION)
+                .apply()
+            true
+        } else {
+            prefs.getBoolean(KEY_LOCAL_CDN_ALLOW_VERSION_FALLBACK, defaults.localCdnAllowVersionFallback)
+        }
         return AppSettings(
             deepOptimizationEnabled = prefs.getBoolean(KEY_DEEP_OPTIMIZATION, defaults.deepOptimizationEnabled),
             dnsAdBlockerEnabled = prefs.getBoolean(KEY_DNS_AD_BLOCKER, defaults.dnsAdBlockerEnabled),
             blockDohDot = prefs.getBoolean(KEY_BLOCK_DOH_DOT, defaults.blockDohDot),
             headerOptimizationEnabled = prefs.getBoolean(KEY_HEADER_OPTIMIZATION, defaults.headerOptimizationEnabled),
             localCdnEnabled = prefs.getBoolean(KEY_LOCAL_CDN, defaults.localCdnEnabled),
-            localCdnAllowVersionFallback = prefs.getBoolean(KEY_LOCAL_CDN_ALLOW_VERSION_FALLBACK, defaults.localCdnAllowVersionFallback),
+            localCdnAllowVersionFallback = allowFallback,
             webFontDropperEnabled = prefs.getBoolean(KEY_WEB_FONT_DROPPER, defaults.webFontDropperEnabled),
             keepIconFonts = prefs.getBoolean(KEY_KEEP_ICON_FONTS, defaults.keepIconFonts),
             urlParamStripperEnabled = prefs.getBoolean(KEY_URL_PARAM_STRIPPER, defaults.urlParamStripperEnabled),
@@ -137,6 +147,8 @@ class SettingsRepository(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "pourdata_settings"
+        private const val KEY_PREFS_VERSION = "prefs_version"
+        private const val CURRENT_PREFS_VERSION = 2
         private const val KEY_DEEP_OPTIMIZATION = "deep_optimization_enabled"
         private const val KEY_DNS_AD_BLOCKER = "dns_ad_blocker_enabled"
         private const val KEY_BLOCK_DOH_DOT = "block_doh_dot"

@@ -22,67 +22,82 @@ OUT_MAPPINGS_JSON = OUT_DIR / "mappings.json"
 
 # Target max size for resources/ + mappings.json <= 12 MB.
 # Reserve ~1.0 MB for mappings.json and existing legacy files.
-MAX_RESOURCES_BYTES = 10_500_000
+MAX_RESOURCES_BYTES = 11_000_000
 
 PRIORITY_LIBS = [
-    "jquery",
-    "jqueryui",
-    "bootstrap",
-    "twitter-bootstrap",
+    # 15 libraries from .ref/localcdn_test.go (localcdn.org/test/ worst-case suite)
     "font-awesome",
-    "fontawesome",
+    "bootstrap-slider",
+    "animate.css",
+    "toastr.js",
+    "plyr",
+    "jquery",
+    "wow",
+    "twitter-bootstrap",
+    "jquery-validate",
+    "jeditable.js",
+    "lazysizes",
+    "clipboard.js",
+    "p2p-media-loader-core",
+    "d3",
+    "rickshaw",
+    # Other high-popularity libraries
     "angular.js",
-    "angular",
     "vue",
     "react",
     "react-dom",
     "lodash.js",
-    "lodash",
     "moment.js",
-    "moment",
     "axios",
     "popper.js",
-    "popperjs",
     "chart.js",
-    "d3",
-    "gsap",
     "alpinejs",
-    "tailwindcss",
-    "animate.css",
-    "normalize",
-    "highlight.js",
-    "prism",
     "select2",
     "slick-carousel",
-    "swiper",
-    "owl-carousel",
-    "magnific-popup",
-    "clipboard.js",
+    "Swiper",
+    "leaflet",
     "marked",
     "dompurify",
     "dayjs",
     "underscore.js",
-    "underscore",
     "backbone.js",
+    "webfont",
+    "modernizr",
+    "waypoints",
+    "highlight.js",
+    "katex",
+    "sweetalert2",
+    "feather-icons",
+    "bootstrap-icons",
+    "typed.js",
+    "aos",
+    "crypto-js",
+    "js-cookie",
+    "handlebars",
+    "i18next",
+    "jqueryui",
+    "bootstrap",
+    "fontawesome",
+    "angular",
+    "lodash",
+    "moment",
+    "popperjs",
+    "gsap",
+    "tailwindcss",
+    "normalize",
+    "prism",
+    "swiper",
+    "owl-carousel",
+    "magnific-popup",
+    "underscore",
     "backbone",
     "ember.js",
     "ember",
     "three.js",
-    "leaflet",
-    "sweetalert2",
-    "toastr.js",
     "toastr",
-    "feather-icons",
-    "bootstrap-icons",
-    "webfont",
-    "modernizr",
-    "waypoints",
     "isotope",
     "masonry",
     "particles.js",
-    "typed.js",
-    "aos",
-    "lazysizes",
     "core-js",
     "rxjs",
     "preact",
@@ -90,17 +105,11 @@ PRIORITY_LIBS = [
     "codemirror",
     "quill",
     "flatpickr",
-    "katex",
     "video.js",
-    "plyr",
     "howler",
     "socket.io",
     "localforage",
-    "crypto-js",
-    "js-cookie",
-    "handlebars",
     "mustache",
-    "i18next",
 ]
 
 
@@ -208,17 +217,59 @@ def select_and_copy_resources() -> tuple[list[str], dict[str, list[str]]]:
 
     total_bytes = 0
     copied_libs = []
+    priority_set = set(PRIORITY_LIBS)
+
+    def should_copy_file(lib: str, rel_parts: tuple[str, ...], file_path: Path) -> bool:
+        # Skip sprites/ directories (e.g. font-awesome sprites/*.svg)
+        if "sprites" in rel_parts:
+            return False
+        # Inside fonts/ or webfonts/, keep only .woff2
+        if "fonts" in rel_parts or "webfonts" in rel_parts:
+            if file_path.suffix.lower() in {".eot", ".ttf", ".svg", ".woff"}:
+                return False
+        # For font-awesome, keep js/ only for 5.15.4 (avoids huge 6.x/7.x js/all.min.jsm)
+        if lib == "font-awesome" and "js" in rel_parts:
+            if len(rel_parts) >= 2 and rel_parts[0] != "5.15.4":
+                return False
+        return True
+
+    def copy_filtered_lib(lib: str, src_lib: Path, dst_lib: Path) -> int:
+        copied_bytes = 0
+        for p in src_lib.rglob("*"):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(src_lib)
+            if not should_copy_file(lib, rel.parts, p):
+                continue
+            size = p.stat().st_size
+            target = dst_lib / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, target)
+            copied_bytes += size
+        return copied_bytes
+
+    def filtered_lib_size(lib: str, src_lib: Path) -> int:
+        total = 0
+        for p in src_lib.rglob("*"):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(src_lib)
+            if should_copy_file(lib, rel.parts, p):
+                total += p.stat().st_size
+        return total
 
     for lib in ordered_libs:
         src_lib = available_dirs[lib]
-        lib_bytes = dir_size(src_lib)
+        lib_bytes = filtered_lib_size(lib, src_lib)
         if lib_bytes == 0:
+            continue
+        if lib not in priority_set and lib_bytes > 2_000_000:
             continue
         if total_bytes + lib_bytes > MAX_RESOURCES_BYTES:
             continue
         dst_lib = OUT_RESOURCES_DIR / lib
-        shutil.copytree(src_lib, dst_lib)
-        total_bytes += lib_bytes
+        actual_bytes = copy_filtered_lib(lib, src_lib, dst_lib)
+        total_bytes += actual_bytes
         copied_libs.append(lib)
 
     # Build files list and versions index

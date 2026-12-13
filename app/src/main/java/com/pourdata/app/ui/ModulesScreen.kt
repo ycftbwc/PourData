@@ -151,7 +151,7 @@ fun ModulesScreen(viewModel: PourDataViewModel) {
             subContent = {
                 SubToggleRow(
                     title = "Allow Closest Version Fallback",
-                    description = "When off (default, SRI-safe), only exact library version matches are served locally. Enable to fall back to the closest bundled version.",
+                    description = "Enabled by default and paired with CDN SRI (integrity) attribute stripping so sites like localcdn.org/test/ work seamlessly. Disable to require exact library version matches.",
                     checked = settings.localCdnAllowVersionFallback,
                     enabled = settings.localCdnEnabled,
                     onCheckedChange = { checked ->

@@ -185,6 +185,21 @@ fun DashboardScreen(
                     Text(if (isRunning) "Stop PourData VPN" else "Start PourData VPN")
                 }
 
+                if (isRunning && !settings.deepOptimizationEnabled) {
+                    val modeTip = if (privateDns.isActive) {
+                        "Private DNS is active (port-53 DNS blocked/hidden). Enable Mode 2: Deep Optimization in Modules to optimize & log HTTP/HTTPS traffic."
+                    } else if (!caCertInstalled) {
+                        "DNS-Only mode active. Install Root CA and enable Mode 2 in Modules to optimize HTTP/HTTPS traffic."
+                    } else {
+                        "DNS-Only mode active. Enable Mode 2: Deep Optimization in Modules to optimize & log HTTP/HTTPS traffic."
+                    }
+                    Text(
+                        text = modeTip,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+
                 Text(
                     text = "Tip: Add the PourData Quick Settings tile from your notification shade for 1-tap toggle.",
                     style = MaterialTheme.typography.labelSmall,

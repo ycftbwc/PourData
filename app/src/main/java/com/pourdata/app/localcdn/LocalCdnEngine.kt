@@ -69,8 +69,8 @@ class LocalCdnEngine(
         private val VERSION_RE = Regex("""(?:\d{1,2}\.){1,3}\d{1,2}(?:-\d)?|latest""")
         private val SINGLE_NUMBER_RE = Regex("""[@/v](\d{1,2})([/.]|$)""")
 
-        private const val JS_CONTENT_TYPE = "application/javascript; charset=utf-8"
-        private const val CSS_CONTENT_TYPE = "text/css; charset=utf-8"
+        private const val JS_CONTENT_TYPE = "application/javascript;charset=UTF-8"
+        private const val CSS_CONTENT_TYPE = "text/css;charset=UTF-8"
 
         private val LEGACY_SUPPORTED_HOSTS = setOf(
             "cdnjs.cloudflare.com",
@@ -146,6 +146,14 @@ class LocalCdnEngine(
 
     fun supportedHostCount(): Int = mappings?.hosts?.size ?: LEGACY_SUPPORTED_HOSTS.size
 
+    fun cdnHosts(): Set<String> = mappings?.hosts?.keys ?: LEGACY_SUPPORTED_HOSTS
+
+    fun isKnownCdnHost(host: String): Boolean {
+        val normalized = host.lowercase()
+        val mapped = mappings?.hosts
+        return if (mapped != null) normalized in mapped else normalized in LEGACY_SUPPORTED_HOSTS
+    }
+
     fun match(host: String, path: String): LocalCdnMatch? {
         val normalizedHost = host.trim().lowercase()
         val data = mappings
@@ -161,8 +169,11 @@ class LocalCdnEngine(
 
         val headers = linkedMapOf(
             "Content-Type" to match.contentType,
+            "Cache-Control" to "no-cache",
             "Access-Control-Allow-Origin" to "*",
-            "Cache-Control" to "public, max-age=31536000, immutable",
+            "Access-Control-Allow-Methods" to "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers" to "*",
+            "X-LocalCDN" to "1",
             "X-PourData-LocalCDN" to match.libraryName,
             "Content-Length" to body.size.toString()
         )
@@ -204,7 +215,7 @@ class LocalCdnEngine(
         val hasQuery = path.contains('?')
 
         for ((bp, pm) in hostMappings) {
-            if (cleanPath.startsWith(bp) || (hasQuery && path.startsWith(bp))) {
+            if (cleanPath.startsWith(bp)) {
                 if (bp.length > bestBasePath.length) {
                     bestBasePath = bp
                     bestPatternMap = pm
@@ -212,6 +223,25 @@ class LocalCdnEngine(
             }
         }
         val patternMap = bestPatternMap ?: return null
+
+        if (hasQuery && bestBasePath.isNotEmpty()) {
+            val querySub = path.substring(bestBasePath.length)
+            for ((mold, rel) in patternMap) {
+                if (querySub.startsWith(mold)) {
+                    val resolvedQuery = resolveLocalFile(rel, data.files)
+                    if (resolvedQuery != null) {
+                        val libName = resolvedQuery.substringBefore('/')
+                        return LocalCdnMatch(
+                            libraryName = libName,
+                            assetPath = "localcdn/resources/$resolvedQuery",
+                            contentType = contentTypeForPath(resolvedQuery),
+                            estimatedBytesSaved = DEFAULT_ESTIMATED_BYTES_SAVED
+                        )
+                    }
+                }
+            }
+        }
+
         val resourcePath = cleanPath.substring(bestBasePath.length)
 
         var requestedVersion = ""
@@ -249,7 +279,7 @@ class LocalCdnEngine(
 
         if (relResourcePath.contains(VERSION_PLACEHOLDER)) {
             val lib = relResourcePath.substringBefore('/')
-            val targetVersion = if (allowVersionFallback()) {
+            val targetVersion = if (allowVersionFallback() || requestedVersion == "latest") {
                 bestVersion(lib, requestedVersion, data.versions)
             } else {
                 if (requestedVersion.isEmpty()) return null

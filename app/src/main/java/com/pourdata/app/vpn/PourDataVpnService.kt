@@ -141,6 +141,7 @@ class PourDataVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addRoute("::", 0)
             .addDnsServer("10.215.173.2")
+            .addDnsServer("fd00:1:fd00:1:fd00:1:fd00:2")
 
         // Prevent routing loops by excluding PourData itself
         try {
@@ -165,21 +166,18 @@ class PourDataVpnService : VpnService() {
             return
         }
 
-        var proxyPort = 0
-        if (settings.deepOptimizationEnabled) {
-            val proxy = LocalTlsProxyServer(
-                settingsRepository = container.settingsRepository,
-                statsRepository = container.statsRepository,
-                caCertificateManager = container.caCertificateManager,
-                cloudflareBypassDetector = container.cloudflareBypassDetector,
-                certPinningBypassManager = container.certPinningBypassManager,
-                httpTrafficOptimizer = container.createHttpTrafficOptimizer { socket -> protect(socket) },
-                protectSocket = { socket -> protect(socket) }
-            )
-            proxy.start()
-            localProxyServer = proxy
-            proxyPort = proxy.localPort
-        }
+        val proxy = LocalTlsProxyServer(
+            settingsRepository = container.settingsRepository,
+            statsRepository = container.statsRepository,
+            caCertificateManager = container.caCertificateManager,
+            cloudflareBypassDetector = container.cloudflareBypassDetector,
+            certPinningBypassManager = container.certPinningBypassManager,
+            httpTrafficOptimizer = container.createHttpTrafficOptimizer { socket -> protect(socket) },
+            protectSocket = { socket -> protect(socket) }
+        )
+        proxy.start()
+        localProxyServer = proxy
+        val proxyPort = proxy.localPort
 
         VpnStateHolder.update {
             it.copy(
@@ -214,7 +212,17 @@ class PourDataVpnService : VpnService() {
             scope = serviceScope,
             protectSocket = { socket -> protect(socket) },
             writeTunPacket = { pkt -> writeTunPacket(output, pkt) },
-            upstreamDnsProvider = { container.settingsRepository.settings.value.upstreamDns.ifBlank { "1.1.1.1" } }
+            upstreamDnsProvider = { container.settingsRepository.settings.value.upstreamDns.ifBlank { "1.1.1.1" } },
+            localProxyPortProvider = { localProxyServer?.localPort ?: 0 },
+            registerProxyMeta = { clientPort, targetHost, targetPort, appPkg ->
+                localProxyServer?.registerConnectionMeta(clientPort, targetHost, targetPort, appPkg)
+            },
+            shouldInterceptPort = { port, _, mitmBypass ->
+                !isPaused &&
+                    container.settingsRepository.settings.value.deepOptimizationEnabled &&
+                    !mitmBypass &&
+                    (port == PORT_HTTP || port == PORT_HTTPS)
+            }
         )
         val udpRelay = UdpRelayManager(
             scope = serviceScope,
@@ -342,7 +350,11 @@ class PourDataVpnService : VpnService() {
 
                 // Relay TCP & UDP traffic through protected sockets
                 when (packetInfo.protocol) {
-                    PROTO_TCP -> tcpRelay.handlePacket(packetInfo, buffer)
+                    PROTO_TCP -> {
+                        val mitmBypass = (appRule?.mitmBypass == true) ||
+                            container.certPinningBypassManager.shouldBypassTls(appPackage, null)
+                        tcpRelay.handlePacket(packetInfo, buffer, appPackage, mitmBypass)
+                    }
                     PROTO_UDP -> udpRelay.handlePacket(packetInfo, buffer)
                 }
             }
@@ -374,8 +386,14 @@ class PourDataVpnService : VpnService() {
         val activeSessions = (tcpRelayManager?.activeSessionCount() ?: 0) +
             (udpRelayManager?.activeSessionCount() ?: 0)
         val privateDns = PrivateDnsDetector.detect(this)
+        val currentMode = if (container.settingsRepository.settings.value.deepOptimizationEnabled) {
+            VpnMode.DEEP_OPTIMIZATION
+        } else {
+            VpnMode.DNS_ONLY
+        }
         VpnStateHolder.update {
             it.copy(
+                mode = currentMode,
                 activeSessions = activeSessions,
                 privateDnsStatus = privateDns
             )

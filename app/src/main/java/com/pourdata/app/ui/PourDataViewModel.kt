@@ -51,10 +51,10 @@ class PourDataViewModel(application: Application) : AndroidViewModel(application
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val recentLogs: StateFlow<List<ConnectionLogEntity>> = container.statsRepository.recentLogs
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val totalLogCount: StateFlow<Int> = container.statsRepository.totalLogCount
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
     val topApps: StateFlow<List<TopSavingItem>> = container.statsRepository.topApps
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())

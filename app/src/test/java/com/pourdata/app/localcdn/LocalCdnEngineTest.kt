@@ -34,7 +34,7 @@ class LocalCdnEngineTest {
         val response = engine.serve("code.jquery.com", "/jquery-3.7.1.min.js")
         assertNotNull(response)
         assertEquals(200, response!!.statusCode)
-        assertEquals("application/javascript; charset=utf-8", response.contentType)
+        assertEquals("application/javascript;charset=UTF-8", response.contentType)
         assertEquals("*", response.headers["Access-Control-Allow-Origin"])
         assertEquals("jQuery", response.headers["X-PourData-LocalCDN"])
         assertArrayEquals(assets["localcdn/jquery-3.7.1.min.js"], response.body)
@@ -45,14 +45,14 @@ class LocalCdnEngineTest {
         val cssResponse = engine.serve("cdn.jsdelivr.net", "/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css")
         assertNotNull(cssResponse)
         assertEquals(200, cssResponse!!.statusCode)
-        assertEquals("text/css; charset=utf-8", cssResponse.contentType)
+        assertEquals("text/css;charset=UTF-8", cssResponse.contentType)
         assertEquals("*", cssResponse.headers["Access-Control-Allow-Origin"])
         assertEquals("Bootstrap CSS", cssResponse.headers["X-PourData-LocalCDN"])
 
         val jsResponse = engine.serve("cdn.jsdelivr.net", "/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js")
         assertNotNull(jsResponse)
         assertEquals(200, jsResponse!!.statusCode)
-        assertEquals("application/javascript; charset=utf-8", jsResponse.contentType)
+        assertEquals("application/javascript;charset=UTF-8", jsResponse.contentType)
         assertEquals("Bootstrap JS", jsResponse.headers["X-PourData-LocalCDN"])
     }
 
@@ -61,7 +61,7 @@ class LocalCdnEngineTest {
         val response = engine.serve("cdnjs.cloudflare.com", "/ajax/libs/lodash.js/4.17.21/lodash.min.js")
         assertNotNull(response)
         assertEquals(200, response!!.statusCode)
-        assertEquals("application/javascript; charset=utf-8", response.contentType)
+        assertEquals("application/javascript;charset=UTF-8", response.contentType)
         assertEquals("*", response.headers["Access-Control-Allow-Origin"])
         assertEquals("Lodash", response.headers["X-PourData-LocalCDN"])
     }
@@ -84,7 +84,7 @@ class LocalCdnEngineTest {
         val faResponse = engine.serve("cdnjs.cloudflare.com", "/ajax/libs/font-awesome/6.5.2/css/all.min.css")
         assertNotNull(faResponse)
         assertEquals(200, faResponse!!.statusCode)
-        assertEquals("text/css; charset=utf-8", faResponse.contentType)
+        assertEquals("text/css;charset=UTF-8", faResponse.contentType)
         assertEquals("Font Awesome CSS", faResponse.headers["X-PourData-LocalCDN"])
 
         val jqGoogle = engine.serve("ajax.googleapis.com", "/ajax/libs/jquery/3.7.1/jquery.min.js?ver=1")
@@ -123,24 +123,24 @@ class LocalCdnEngineTest {
         val jqGoogle = realEngine.serve("ajax.googleapis.com", "/ajax/libs/jquery/3.7.1/jquery.min.js")
         assertNotNull(jqGoogle)
         assertEquals(200, jqGoogle!!.statusCode)
-        assertEquals("application/javascript; charset=utf-8", jqGoogle.contentType)
+        assertEquals("application/javascript;charset=UTF-8", jqGoogle.contentType)
         assertEquals("*", jqGoogle.headers["Access-Control-Allow-Origin"])
         assertEquals("jquery", jqGoogle.libraryName)
 
         val jqCode = realEngine.serve("code.jquery.com", "/jquery-3.7.1.min.js?ver=123")
         assertNotNull(jqCode)
         assertEquals(200, jqCode!!.statusCode)
-        assertEquals("application/javascript; charset=utf-8", jqCode.contentType)
+        assertEquals("application/javascript;charset=UTF-8", jqCode.contentType)
 
         val lodashCdnjs = realEngine.serve("cdnjs.cloudflare.com", "/ajax/libs/lodash.js/4.17.21/lodash.min.js")
         assertNotNull(lodashCdnjs)
         assertEquals(200, lodashCdnjs!!.statusCode)
-        assertEquals("application/javascript; charset=utf-8", lodashCdnjs.contentType)
+        assertEquals("application/javascript;charset=UTF-8", lodashCdnjs.contentType)
 
         val bsJsdelivr = realEngine.serve("cdn.jsdelivr.net", "/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css")
         assertNotNull(bsJsdelivr)
         assertEquals(200, bsJsdelivr!!.statusCode)
-        assertEquals("text/css; charset=utf-8", bsJsdelivr.contentType)
+        assertEquals("text/css;charset=UTF-8", bsJsdelivr.contentType)
     }
 
     @Test
@@ -156,7 +156,44 @@ class LocalCdnEngineTest {
         val response = fallbackEngine.serve("ajax.googleapis.com", "/ajax/libs/jquery/3.99.99/jquery.min.js")
         assertNotNull(response)
         assertEquals(200, response!!.statusCode)
-        assertEquals("application/javascript; charset=utf-8", response.contentType)
+        assertEquals("application/javascript;charset=UTF-8", response.contentType)
         assertEquals("jquery", response.libraryName)
+    }
+
+    @Test
+    fun `worstCaseTestWebsiteAll17FrameworksPass`() {
+        val fallbackEngine = LocalCdnEngine(fileAssetProvider(), allowVersionFallback = { true })
+        val frameworks = listOf(
+            "use.fontawesome.com" to "/releases/v5.7.2/css/all.css",
+            "cdnjs.cloudflare.com" to "/ajax/libs/bootstrap-slider/10.0.0/css/bootstrap-slider.css",
+            "cdnjs.cloudflare.com" to "/ajax/libs/animate.css/3.5.2/animate.min.css",
+            "cdnjs.cloudflare.com" to "/ajax/libs/toastr.js/2.1.3/toastr.min.css",
+            "cdnjs.cloudflare.com" to "/ajax/libs/plyr/3.5.6/plyr.css",
+            "ajax.googleapis.com" to "/ajax/libs/jquery/2.1.4/jquery.min.js",
+            "cdnjs.cloudflare.com" to "/ajax/libs/wow/1.1.2/wow.min.js",
+            "cdnjs.cloudflare.com" to "/ajax/libs/twitter-bootstrap/3.3.7/js/bootstrap.min.js",
+            "cdnjs.cloudflare.com" to "/ajax/libs/bootstrap-slider/10.0.0/bootstrap-slider.min.js",
+            "cdnjs.cloudflare.com" to "/ajax/libs/jquery-validate/1.17.0/jquery.validate.min.js",
+            "cdnjs.cloudflare.com" to "/ajax/libs/jeditable.js/1.7.3/jeditable.min.js",
+            "cdnjs.cloudflare.com" to "/ajax/libs/toastr.js/2.1.3/toastr.min.js",
+            "cdnjs.cloudflare.com" to "/ajax/libs/lazysizes/4.0.1/lazysizes.min.js",
+            "cdnjs.cloudflare.com" to "/ajax/libs/clipboard.js/2.0.1/clipboard.min.js",
+            "cdn.jsdelivr.net" to "/npm/p2p-media-loader-core@latest/build/p2p-media-loader-core.min.js",
+            "cdnjs.cloudflare.com" to "/ajax/libs/d3/3.5.17/d3.min.js",
+            "cdnjs.cloudflare.com" to "/ajax/libs/rickshaw/1.6.3/rickshaw.min.js"
+        )
+
+        for ((host, path) in frameworks) {
+            val response = fallbackEngine.serve(host, path)
+            assertNotNull("Expected LocalCDN match for https://$host$path", response)
+            assertEquals(200, response!!.statusCode)
+            assertEquals("no-cache", response.headers["Cache-Control"])
+            assertEquals("1", response.headers["X-LocalCDN"])
+            assertTrue(
+                "Expected ;charset=UTF-8 in Content-Type for https://$host$path, got ${response.contentType}",
+                response.contentType.endsWith(";charset=UTF-8")
+            )
+            assertTrue(response.body.isNotEmpty())
+        }
     }
 }

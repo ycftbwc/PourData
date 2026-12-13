@@ -215,15 +215,32 @@ class LocalCdnEngine(
         val hasQuery = path.contains('?')
 
         for ((bp, pm) in hostMappings) {
-            if (cleanPath.startsWith(bp)) {
+            if (cleanPath.startsWith(bp) || (hasQuery && path.startsWith(bp))) {
                 if (bp.length > bestBasePath.length) {
                     bestBasePath = bp
                     bestPatternMap = pm
                 }
             }
         }
-        if (normalizedHost == "use.fontawesome.com") {
-            matchFontAwesomeWebfont(path, data)?.let { return it }
+        if (normalizedHost == "fonts.googleapis.com" || normalizedHost == "fonts.gstatic.com") {
+            val cleanRel = cleanPath.trimStart('/')
+            if (cleanRel.isNotEmpty() && !cleanRel.contains("..")) {
+                val materialCandidate = "google-material-design-icons/$cleanRel"
+                if (materialCandidate in data.files) {
+                    return LocalCdnMatch(
+                        libraryName = "google-material-design-icons",
+                        assetPath = "localcdn/resources/$materialCandidate",
+                        contentType = contentTypeForPath(materialCandidate),
+                        estimatedBytesSaved = DEFAULT_ESTIMATED_BYTES_SAVED
+                    )
+                }
+            }
+        }
+        if (normalizedHost == "use.fontawesome.com" ||
+            cleanPath.contains("font-awesome", ignoreCase = true) ||
+            cleanPath.contains("fontawesome", ignoreCase = true)
+        ) {
+            matchFontAwesomeWebfont(cleanPath, data)?.let { return it }
         }
         val patternMap = bestPatternMap ?: return null
 
@@ -269,29 +286,57 @@ class LocalCdnEngine(
         }
 
         var bestMold = ""
-        var relResourcePath = ""
+        var relResourceTemplate = ""
         for ((mold, rel) in patternMap) {
             if (pattern.startsWith(mold) && mold.length > bestMold.length) {
                 bestMold = mold
-                relResourcePath = rel
+                relResourceTemplate = rel
             }
         }
-        if (relResourcePath.isEmpty()) {
+        if (relResourceTemplate.isEmpty()) {
             return null
         }
 
-        if (relResourcePath.contains(VERSION_PLACEHOLDER)) {
-            val lib = relResourcePath.substringBefore('/')
+        // Directory prefix mappings (e.g. "tinymce/{version}/" -> "tinymce/{version}/")
+        // append the remaining subpath from resourcePath after bestMold.
+        if (relResourceTemplate.endsWith("/")) {
+            val rawPrefixLen = if (bestMold.contains(VERSION_PLACEHOLDER)) {
+                bestMold.replace(VERSION_PLACEHOLDER, requestedVersion).length
+            } else {
+                bestMold.length
+            }
+            val rawSuffix = if (rawPrefixLen <= resourcePath.length) {
+                resourcePath.substring(rawPrefixLen).trimStart('/')
+            } else {
+                ""
+            }
+            if (rawSuffix.isEmpty() || rawSuffix.contains("..")) return null
+            relResourceTemplate = "$relResourceTemplate$rawSuffix"
+        }
+
+        val hasVerPlaceholder = relResourceTemplate.contains(VERSION_PLACEHOLDER)
+        val lib = relResourceTemplate.substringBefore('/')
+        val resolved = if (hasVerPlaceholder) {
             val targetVersion = if (allowVersionFallback() || requestedVersion == "latest") {
                 bestVersion(lib, requestedVersion, data.versions)
             } else {
                 if (requestedVersion.isEmpty()) return null
                 requestedVersion
             }
-            relResourcePath = relResourcePath.replace(VERSION_PLACEHOLDER, targetVersion)
-        }
+            val primaryRel = relResourceTemplate.replace(VERSION_PLACEHOLDER, targetVersion)
+            resolveLocalFile(primaryRel, data.files) ?: run {
+                if (!allowVersionFallback()) null
+                else {
+                    data.versions[lib].orEmpty().firstNotNullOfOrNull { altVer ->
+                        if (altVer == targetVersion) null
+                        else resolveLocalFile(relResourceTemplate.replace(VERSION_PLACEHOLDER, altVer), data.files)
+                    }
+                }
+            }
+        } else {
+            resolveLocalFile(relResourceTemplate, data.files)
+        } ?: return null
 
-        val resolved = resolveLocalFile(relResourcePath, data.files) ?: return null
         val libraryName = resolved.substringBefore('/')
         return LocalCdnMatch(
             libraryName = libraryName,
@@ -301,27 +346,47 @@ class LocalCdnEngine(
         )
     }
 
-    private fun matchFontAwesomeWebfont(path: String, data: MappingsData): LocalCdnMatch? {
-        val cleanPath = path.substringBefore('?').substringBefore('#')
-        val wfIdx = cleanPath.indexOf("/webfonts/", ignoreCase = true)
-        if (wfIdx < 0) return null
-        val fileName = cleanPath.substring(wfIdx + "/webfonts/".length)
+    private fun matchFontAwesomeWebfont(cleanPath: String, data: MappingsData): LocalCdnMatch? {
+        val markers = listOf("/webfonts/", "/fonts/", "/font/")
+        var matchedMarker: String? = null
+        var idx = -1
+        for (m in markers) {
+            val pos = cleanPath.indexOf(m, ignoreCase = true)
+            if (pos >= 0) {
+                matchedMarker = m
+                idx = pos
+                break
+            }
+        }
+        if (matchedMarker == null || idx < 0) return null
+        val fileName = cleanPath.substring(idx + matchedMarker.length)
         if (fileName.isEmpty() || fileName.contains('/') || fileName.contains("..")) return null
+        val subDir = matchedMarker.trim('/')
         val verMatch = VERSION_RE.find(cleanPath)
         val requestedVer = verMatch?.value ?: ""
         val targetVer = if (allowVersionFallback() || requestedVer == "latest") {
             bestVersion("font-awesome", requestedVer, data.versions)
         } else {
+            if (requestedVer.isEmpty()) return null
             requestedVer
         }
-        val candidate = "font-awesome/$targetVer/webfonts/$fileName"
-        if (candidate in data.files) {
-            return LocalCdnMatch(
-                libraryName = "font-awesome",
-                assetPath = "localcdn/resources/$candidate",
-                contentType = contentTypeForPath(candidate),
-                estimatedBytesSaved = DEFAULT_ESTIMATED_BYTES_SAVED
-            )
+        val candidateVers = if (allowVersionFallback()) {
+            (listOf(targetVer) + data.versions["font-awesome"].orEmpty()).distinct()
+        } else {
+            listOf(targetVer)
+        }
+        for (ver in candidateVers) {
+            for (dir in listOf(subDir, "webfonts", "fonts", "font").distinct()) {
+                val candidate = "font-awesome/$ver/$dir/$fileName"
+                if (candidate in data.files) {
+                    return LocalCdnMatch(
+                        libraryName = "font-awesome",
+                        assetPath = "localcdn/resources/$candidate",
+                        contentType = contentTypeForPath(candidate),
+                        estimatedBytesSaved = DEFAULT_ESTIMATED_BYTES_SAVED
+                    )
+                }
+            }
         }
         return null
     }
@@ -417,7 +482,8 @@ class LocalCdnEngine(
             "jpg", "jpeg" -> "image/jpeg"
             "gif" -> "image/gif"
             "webp" -> "image/webp"
-            "json", "map" -> "application/json; charset=utf-8"
+            "json", "map" -> "application/json"
+            "html", "htm" -> "text/html;charset=UTF-8"
             else -> "application/octet-stream"
         }
     }

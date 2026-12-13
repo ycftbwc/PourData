@@ -197,12 +197,46 @@ class LocalCdnEngineTest {
         }
     }
     @Test
-    fun `use_fontawesome_com webfonts match bundled font-awesome woff2 assets`() {
+    fun `use_fontawesome_com and cdnjs webfonts match bundled font-awesome woff2 assets`() {
         val fallbackEngine = LocalCdnEngine(fileAssetProvider(), allowVersionFallback = { true })
-        val response = fallbackEngine.serve("use.fontawesome.com", "/releases/v5.7.2/webfonts/fa-solid-900.woff2")
-        assertNotNull(response)
-        assertEquals(200, response!!.statusCode)
-        assertEquals("font/woff2", response.contentType)
-        assertTrue(response.body.isNotEmpty())
+        for ((host, path) in listOf(
+            "use.fontawesome.com" to "/releases/v5.7.2/webfonts/fa-solid-900.woff2",
+            "cdnjs.cloudflare.com" to "/ajax/libs/font-awesome/7.0.1/webfonts/fa-solid-900.woff2"
+        )) {
+            val response = fallbackEngine.serve(host, path)
+            assertNotNull("Expected webfont match for https://$host$path", response)
+            assertEquals(200, response!!.statusCode)
+            assertEquals("font/woff2", response.contentType)
+            assertTrue(response.body.isNotEmpty())
+        }
+    }
+
+    @Test
+    fun `material icons CSS and webfonts and tinymce directory prefix assets match 1 to 1`() {
+        val fallbackEngine = LocalCdnEngine(fileAssetProvider(), allowVersionFallback = { true })
+
+        val miCss = fallbackEngine.serve("fonts.googleapis.com", "/css?family=Material+Icons")
+        assertNotNull(miCss)
+        assertEquals(200, miCss!!.statusCode)
+        assertEquals("text/css;charset=UTF-8", miCss.contentType)
+        assertEquals("no-cache", miCss.headers["Cache-Control"])
+
+        val miWoff2 = fallbackEngine.serve("fonts.googleapis.com", "/materialicons/v145/MaterialIcons.woff2")
+        assertNotNull(miWoff2)
+        assertEquals(200, miWoff2!!.statusCode)
+        assertEquals("font/woff2", miWoff2.contentType)
+
+        for (path in listOf(
+            "/ajax/libs/tinymce/7.2.1/tinymce.min.js",
+            "/ajax/libs/tinymce/7.2.1/models/dom/model.min.js",
+            "/ajax/libs/tinymce/7.2.1/themes/silver/theme.min.js",
+            "/ajax/libs/tinymce/7.2.1/icons/default/icons.min.js"
+        )) {
+            val tiny = fallbackEngine.serve("cdnjs.cloudflare.com", path)
+            assertNotNull("Expected TinyMCE match for $path", tiny)
+            assertEquals(200, tiny!!.statusCode)
+            assertEquals("application/javascript;charset=UTF-8", tiny.contentType)
+            assertEquals("no-cache", tiny.headers["Cache-Control"])
+        }
     }
 }

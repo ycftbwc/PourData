@@ -95,7 +95,7 @@ fun DiagnosticsBackupScreen(
     var importJsonInput by remember { mutableStateOf("") }
     var importFeedback by remember { mutableStateOf<String?>(null) }
 
-    val logFilters = listOf("All", "Optimized", "Blocked", "LocalCDN", "Bypassed", "Passthrough", "Cached")
+    val logFilters = listOf("All", "Optimized", "Blocked", "LocalCDN", "Bypassed", "Passthrough", "Cached", "Errors")
     var selectedLogFilter by remember { mutableStateOf("All") }
 
     val filteredLogs = remember(recentLogs, selectedLogFilter) {
@@ -109,6 +109,7 @@ fun DiagnosticsBackupScreen(
             "Bypassed" -> recentLogs.filter { it.action == "BYPASSED" }
             "Passthrough" -> recentLogs.filter { it.action == "PASSTHROUGH" }
             "Cached" -> recentLogs.filter { it.action == "CACHE_HIT" }
+            "Errors" -> recentLogs.filter { it.action == "PROXY_ERROR" || it.action == "PASSTHROUGH_ERROR" }
             else -> recentLogs
         }
     }
@@ -672,12 +673,14 @@ private fun ConnectionLogRow(log: ConnectionLogEntity) {
                     .weight(1f)
                     .padding(end = 8.dp)
             ) {
+                val isError = log.action == "PROXY_ERROR" || log.action == "PASSTHROUGH_ERROR"
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.secondaryContainer
+                    color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondaryContainer
                 ) {
                     Text(
                         text = log.action,
+                        color = if (isError) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onSecondaryContainer,
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                         fontWeight = FontWeight.SemiBold

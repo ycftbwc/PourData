@@ -3,6 +3,7 @@ package com.pourdata.app.proxy
 import android.os.Build
 import com.pourdata.app.cloudflare.CertPinningBypassManager
 import com.pourdata.app.cloudflare.CloudflareBypassDetector
+import com.pourdata.app.data.AppSettings
 import com.pourdata.app.data.SettingsRepository
 import com.pourdata.app.data.StatsRepository
 import kotlinx.coroutines.CoroutineDispatcher
@@ -14,6 +15,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.PushbackInputStream
@@ -22,22 +24,49 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 
 class LocalTlsProxyServer(
-    private val caCertificateManager: CaCertificateManager,
+    private val createServerSslContext: (String) -> SSLContext,
     private val cloudflareBypassDetector: CloudflareBypassDetector,
     private val certPinningBypassManager: CertPinningBypassManager,
     private val httpTrafficOptimizer: HttpTrafficOptimizer,
-    private val settingsRepository: SettingsRepository,
-    private val statsRepository: StatsRepository,
+    private val settingsProvider: () -> AppSettings,
+    private val statsSink: TrafficStatsSink,
     private val protectSocket: (Socket) -> Boolean,
     private val isSystemCaVerified: () -> Boolean = { false },
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val resolveAlternateIps: (String) -> List<InetAddress> = { emptyList() }
 ) {
+    constructor(
+        caCertificateManager: CaCertificateManager,
+        cloudflareBypassDetector: CloudflareBypassDetector,
+        certPinningBypassManager: CertPinningBypassManager,
+        httpTrafficOptimizer: HttpTrafficOptimizer,
+        settingsRepository: SettingsRepository,
+        statsRepository: StatsRepository,
+        protectSocket: (Socket) -> Boolean,
+        isSystemCaVerified: () -> Boolean = { false },
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        resolveAlternateIps: (String) -> List<InetAddress> = { emptyList() }
+    ) : this(
+        createServerSslContext = { host -> caCertificateManager.createServerSslContext(host) },
+        cloudflareBypassDetector = cloudflareBypassDetector,
+        certPinningBypassManager = certPinningBypassManager,
+        httpTrafficOptimizer = httpTrafficOptimizer,
+        settingsProvider = { settingsRepository.settings.value },
+        statsSink = statsRepository.asTrafficStatsSink(),
+        protectSocket = protectSocket,
+        isSystemCaVerified = isSystemCaVerified,
+        ioDispatcher = ioDispatcher,
+        resolveAlternateIps = resolveAlternateIps
+    )
     data class ConnectionMeta(
         val targetHost: String,
         val targetPort: Int,
@@ -133,9 +162,19 @@ class LocalTlsProxyServer(
     private fun handleClient(clientSocket: Socket) {
         clientSocket.use { client ->
             val meta = connectionMetaMap.remove(client.port)
-            val targetHost = meta?.targetHost ?: return
-            val targetPort = meta?.targetPort ?: 443
-            val appPackage = meta?.appPackage ?: "unknown"
+            if (meta == null) {
+                statsSink.recordEvent(
+                    appPackage = "unknown",
+                    host = "unknown",
+                    action = "PROXY_ERROR",
+                    reason = "Missing connection meta port ${client.port}",
+                    requestsDelta = 1L
+                )
+                return
+            }
+            val targetHost = meta.targetHost
+            val targetPort = meta.targetPort
+            val appPackage = meta.appPackage
 
             try {
                 client.soTimeout = 15_000
@@ -180,8 +219,11 @@ class LocalTlsProxyServer(
             pushbackIn.unread(peekBuf, 0, peekLen)
 
             val helloInfo = TlsClientHelloInspector.inspectClientHello(peekBuf, peekLen)
-            val sni = helloInfo.sniHostname ?: targetHost
-            val settings = settingsRepository.settings.value
+            val isPlainHttpPeek = !helloInfo.isTls && TlsClientHelloInspector.isLikelyHttpPlaintext(peekBuf, peekLen)
+            val sni = helloInfo.sniHostname
+                ?: (if (isPlainHttpPeek) extractHttpHostFromPeek(peekBuf, peekLen) else null)
+                ?: targetHost
+            val settings = settingsProvider()
 
             val isNonHttpAlpn = TlsClientHelloInspector.shouldBypassAlpn(helloInfo.alpnProtocols)
             val missingSniInTls = helloInfo.isTls && helloInfo.sniHostname.isNullOrBlank()
@@ -202,14 +244,24 @@ class LocalTlsProxyServer(
                     settings.autoBypassCloudflare && cloudflareBypassDetector.isCachedBypassHost(sni) -> "Cloudflare bypass cache"
                     else -> "Cert pinning bypass"
                 }
-                statsRepository.recordEvent(
+                statsSink.recordEvent(
                     appPackage = appPackage,
                     host = sni,
                     action = if (settings.deepOptimizationEnabled) "BYPASSED" else "PASSTHROUGH",
                     reason = bypassReason,
                     requestsDelta = 1L
                 )
-                rawPassthrough(client, pushbackIn, client.getOutputStream(), targetHost, targetPort)
+                val isPlainHttp = isPlainHttpPeek
+                rawPassthrough(
+                    client = client,
+                    clientIn = pushbackIn,
+                    clientOut = client.getOutputStream(),
+                    targetHost = targetHost,
+                    targetPort = targetPort,
+                    appPackage = appPackage,
+                    sni = sni,
+                    isPlaintextHttp = isPlainHttp
+                )
                 return
             }
 
@@ -276,88 +328,129 @@ class LocalTlsProxyServer(
                     } catch (_: Exception) {
                     }
                 }
-            } else if (TlsClientHelloInspector.isLikelyHttpPlaintext(peekBuf, peekLen)) {
+            } else if (isPlainHttpPeek) {
                 try {
                     client.soTimeout = CLIENT_IDLE_TIMEOUT_MS
                 } catch (_: Exception) {
                 }
-                httpTrafficOptimizer.handleHttpSession(
-                    clientIn = pushbackIn,
-                    clientOut = client.getOutputStream(),
-                    targetHost = targetHost,
-                    targetPort = targetPort,
-                    isTls = false,
-                    appPackage = appPackage
-                )
+                try {
+                    httpTrafficOptimizer.handleHttpSession(
+                        clientIn = pushbackIn,
+                        clientOut = client.getOutputStream(),
+                        targetHost = targetHost,
+                        targetPort = targetPort,
+                        isTls = false,
+                        appPackage = appPackage
+                    )
+                } catch (e: Exception) {
+                    statsSink.recordEvent(
+                        appPackage = appPackage,
+                        host = targetHost,
+                        action = "PROXY_ERROR",
+                        reason = "${e.javaClass.simpleName}: ${e.message?.take(120) ?: "plaintext session error"}",
+                        requestsDelta = 1L
+                    )
+                }
             } else {
-                statsRepository.recordEvent(
+                statsSink.recordEvent(
                     appPackage = appPackage,
                     host = sni,
                     action = "PASSTHROUGH",
                     reason = "Non-HTTP TCP stream",
                     requestsDelta = 1L
                 )
-                rawPassthrough(client, pushbackIn, client.getOutputStream(), targetHost, targetPort)
+                rawPassthrough(
+                    client = client,
+                    clientIn = pushbackIn,
+                    clientOut = client.getOutputStream(),
+                    targetHost = targetHost,
+                    targetPort = targetPort,
+                    appPackage = appPackage,
+                    sni = sni,
+                    isPlaintextHttp = false
+                )
             }
         }
     }
 
     private fun handleMitmSocket(mitmSocket: Socket) {
         mitmSocket.use { sock ->
-            val meta = mitmMetaMap.remove(sock.port) ?: return
+            val meta = mitmMetaMap.remove(sock.port)
+            if (meta == null) {
+                statsSink.recordEvent(
+                    appPackage = "unknown",
+                    host = "unknown",
+                    action = "PROXY_ERROR",
+                    reason = "Missing MITM meta port ${sock.port}",
+                    requestsDelta = 1L
+                )
+                return
+            }
             val sni = meta.sni
             val targetPort = meta.targetPort
             val targetHost = meta.targetHost
             val appPackage = meta.appPackage
-            val settings = settingsRepository.settings.value
+            val settings = settingsProvider()
             var requestsCompleted = 0
             try {
-                val sslContext = caCertificateManager.createServerSslContext(sni)
+                val sslContext = createServerSslContext(sni)
                 val sslSocket = sslContext.socketFactory.createSocket(
                     sock,
                     sni,
                     targetPort,
                     true
                 ) as SSLSocket
-                sslSocket.useClientMode = false
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val params = sslSocket.sslParameters
-                    params.applicationProtocols = arrayOf("http/1.1")
-                    sslSocket.sslParameters = params
-                }
-                sslSocket.startHandshake()
                 try {
-                    sock.soTimeout = CLIENT_IDLE_TIMEOUT_MS
-                } catch (_: Exception) {
-                }
-
-                requestsCompleted = httpTrafficOptimizer.handleHttpSession(
-                    clientIn = sslSocket.inputStream,
-                    clientOut = sslSocket.outputStream,
-                    targetHost = sni,
-                    targetPort = targetPort,
-                    isTls = true,
-                    appPackage = appPackage,
-                    upstreamIp = targetHost,
-                    onUpgradeToRaw = {
-                        try {
-                            sock.soTimeout = 0
-                        } catch (_: Exception) {
-                        }
+                    sslSocket.useClientMode = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val params = sslSocket.sslParameters
+                        params.applicationProtocols = arrayOf("http/1.1")
+                        sslSocket.sslParameters = params
                     }
-                )
+                    sslSocket.startHandshake()
+                    try {
+                        sock.soTimeout = CLIENT_IDLE_TIMEOUT_MS
+                    } catch (_: Exception) {
+                    }
+
+                    requestsCompleted = httpTrafficOptimizer.handleHttpSession(
+                        clientIn = sslSocket.inputStream,
+                        clientOut = sslSocket.outputStream,
+                        targetHost = sni,
+                        targetPort = targetPort,
+                        isTls = true,
+                        appPackage = appPackage,
+                        upstreamIp = targetHost,
+                        onUpgradeToRaw = {
+                            try {
+                                sock.soTimeout = 0
+                            } catch (_: Exception) {
+                            }
+                        }
+                    )
+                } finally {
+                    runCatching { sslSocket.close() }
+                }
             } catch (e: SSLHandshakeException) {
                 val caTrustConfirmed = isSystemCaVerified() || settings.caCertInstalledConfirmed
-                if (settings.autoBypassCertPinning &&
+                val allowPinRecord = settings.autoBypassCertPinning &&
                     certPinningBypassManager.isAutoPinRecordingAllowed(appPackage, caTrustConfirmed)
-                ) {
+                if (allowPinRecord) {
                     val reason = e.message ?: "SSLHandshakeException"
                     certPinningBypassManager.recordPinningFailure(appPackage, sni, reason)
-                    statsRepository.recordBypassHost(
+                    statsSink.recordBypassHost(
                         type = "CERT_PINNING",
                         host = sni,
                         appPackage = appPackage,
                         reason = reason
+                    )
+                } else if (requestsCompleted == 0) {
+                    statsSink.recordEvent(
+                        appPackage = appPackage,
+                        host = sni,
+                        action = "PROXY_ERROR",
+                        reason = "Client TLS handshake: ${e.message?.take(120) ?: "SSLHandshakeException"}",
+                        requestsDelta = 1L
                     )
                 }
             } catch (e: Exception) {
@@ -370,11 +463,20 @@ class LocalTlsProxyServer(
                 ) {
                     val reason = e.message ?: e::class.java.simpleName
                     certPinningBypassManager.recordPinningFailure(appPackage, sni, reason)
-                    statsRepository.recordBypassHost(
+                    statsSink.recordBypassHost(
                         type = "CERT_PINNING",
                         host = sni,
                         appPackage = appPackage,
                         reason = reason
+                    )
+                }
+                if (requestsCompleted == 0) {
+                    statsSink.recordEvent(
+                        appPackage = appPackage,
+                        host = sni,
+                        action = "PROXY_ERROR",
+                        reason = "${e.javaClass.simpleName}: ${e.message?.take(120) ?: "mitm error"}",
+                        requestsDelta = 1L
                     )
                 }
             }
@@ -386,15 +488,65 @@ class LocalTlsProxyServer(
         clientIn: InputStream,
         clientOut: OutputStream,
         targetHost: String,
-        targetPort: Int
+        targetPort: Int,
+        appPackage: String,
+        sni: String,
+        isPlaintextHttp: Boolean
     ) {
-        val upstream = Socket()
+        val candidates = buildList {
+            add(targetHost)
+            for (alt in resolveAlternateIps(sni)) {
+                val addr = alt.hostAddress ?: continue
+                if (addr != targetHost && !contains(addr)) {
+                    add(addr)
+                }
+            }
+        }
+        var upstream: Socket? = null
+        var lastError: Exception? = null
         try {
             client.tcpNoDelay = true
-            upstream.tcpNoDelay = true
-            if (!protectSocket(upstream)) return
-            upstream.connect(InetSocketAddress(targetHost, targetPort), CONNECT_TIMEOUT_MS)
-            upstream.use { up ->
+            for ((idx, candidate) in candidates.withIndex()) {
+                val sock = Socket()
+                try {
+                    sock.tcpNoDelay = true
+                    if (!protectSocket(sock)) {
+                        runCatching { sock.close() }
+                        lastError = IOException("protectSocket failed for $candidate:$targetPort")
+                        continue
+                    }
+                    val timeout = if (idx == 0) FIRST_CONNECT_TIMEOUT_MS else CONNECT_TIMEOUT_MS
+                    sock.connect(InetSocketAddress(candidate, targetPort), timeout)
+                    upstream = sock
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                    runCatching { sock.close() }
+                }
+            }
+            val connected = upstream
+            if (connected == null) {
+                statsSink.recordEvent(
+                    appPackage = appPackage,
+                    host = sni,
+                    action = "PASSTHROUGH_ERROR",
+                    reason = "${lastError?.javaClass?.simpleName ?: "ConnectError"}: ${lastError?.message?.take(120) ?: "All upstream candidates failed"}",
+                    requestsDelta = 1L
+                )
+                if (isPlaintextHttp) {
+                    runCatching {
+                        clientOut.write(
+                            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .toByteArray(StandardCharsets.ISO_8859_1)
+                        )
+                        clientOut.flush()
+                    }
+                } else {
+                    runCatching { client.setSoLinger(true, 0) }
+                }
+                return
+            }
+            connected.use { up ->
                 val upIn = up.getInputStream()
                 val upOut = up.getOutputStream()
 
@@ -425,13 +577,36 @@ class LocalTlsProxyServer(
 
                 t1.join(2_000)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            runCatching { upstream?.close() }
+            statsSink.recordEvent(
+                appPackage = appPackage,
+                host = sni,
+                action = "PASSTHROUGH_ERROR",
+                reason = "${e.javaClass.simpleName}: ${e.message?.take(120) ?: "passthrough error"}",
+                requestsDelta = 1L
+            )
         }
+    }
+
+    private fun extractHttpHostFromPeek(data: ByteArray, length: Int): String? {
+        val text = String(data, 0, minOf(length, data.size), StandardCharsets.ISO_8859_1)
+        val lines = text.split("\r\n", "\n")
+        for (i in 1 until lines.size) {
+            val line = lines[i]
+            if (line.isEmpty()) break
+            val colon = line.indexOf(':')
+            if (colon > 0 && line.substring(0, colon).trim().equals("Host", ignoreCase = true)) {
+                return HttpTrafficOptimizer.parseHostFromHeader(line.substring(colon + 1)).takeIf { it.isNotEmpty() }
+            }
+        }
+        return null
     }
 
     companion object {
         private const val PEEK_BUFFER_SIZE = 16384 + 5
+        private const val FIRST_CONNECT_TIMEOUT_MS = 5_000
         private const val CONNECT_TIMEOUT_MS = 10_000
-        private const val CLIENT_IDLE_TIMEOUT_MS = 25_000
+        private const val CLIENT_IDLE_TIMEOUT_MS = 90_000
     }
 }

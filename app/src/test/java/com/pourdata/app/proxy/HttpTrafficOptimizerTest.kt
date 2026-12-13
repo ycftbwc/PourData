@@ -537,4 +537,132 @@ class HttpTrafficOptimizerTest {
         assertTrue(rawResp.contains("HTTP/1.1 200 OK"))
         assertTrue(rawResp.endsWith("OK"))
     }
+
+    @Test
+    fun `protectSocket returning false writes 502 Bad Gateway and records PROXY_ERROR`() {
+        val cacheDir = Files.createTempDirectory("pourdata_cache_protect").toFile()
+        tempDirs.add(cacheDir)
+        val statsSink = FakeTrafficStatsSink()
+        val optimizer = HttpTrafficOptimizer(
+            cloudflareBypassDetector = CloudflareBypassDetector(),
+            certPinningBypassManager = CertPinningBypassManager(),
+            localCdnEngine = LocalCdnEngine(AssetProvider { null }),
+            webFontFilter = WebFontFilter(),
+            responseCache = LocalResponseCache(cacheDir),
+            settingsProvider = { AppSettings() },
+            statsSink = statsSink,
+            protectSocket = { false }
+        )
+
+        val req = ("GET /test HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .toByteArray(StandardCharsets.ISO_8859_1)
+        val clientOut = ByteArrayOutputStream()
+        val count = optimizer.handleHttpSession(
+            clientIn = ByteArrayInputStream(req),
+            clientOut = clientOut,
+            targetHost = "example.com",
+            targetPort = 80,
+            isTls = false,
+            appPackage = "com.example.test",
+            upstreamIp = "127.0.0.1"
+        )
+
+        assertEquals(1, count)
+        val rawResp = String(clientOut.toByteArray(), StandardCharsets.ISO_8859_1)
+        assertTrue(rawResp.startsWith("HTTP/1.1 502 Bad Gateway"))
+        assertTrue(statsSink.events.any { it.startsWith("PROXY_ERROR:example.com") })
+    }
+
+    @Test
+    fun `upstream closing before response headers writes 502 Bad Gateway and records PROXY_ERROR`() {
+        val (optimizer, statsSink) = createOptimizer()
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = thread(start = true) {
+            server.accept().use {
+                // Close immediately without sending any response bytes
+            }
+        }
+
+        val req = ("GET /empty HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .toByteArray(StandardCharsets.ISO_8859_1)
+        val clientOut = ByteArrayOutputStream()
+        val count = optimizer.handleHttpSession(
+            clientIn = ByteArrayInputStream(req),
+            clientOut = clientOut,
+            targetHost = "example.com",
+            targetPort = port,
+            isTls = false,
+            appPackage = "com.example.test",
+            upstreamIp = "127.0.0.1"
+        )
+        serverThread.join(2000)
+        server.close()
+
+        assertEquals(1, count)
+        val rawResp = String(clientOut.toByteArray(), StandardCharsets.ISO_8859_1)
+        assertTrue(rawResp.startsWith("HTTP/1.1 502 Bad Gateway"))
+        assertTrue(statsSink.events.any { it.startsWith("PROXY_ERROR:example.com") })
+    }
+
+    @Test
+    fun `oversized headers return 431, malformed returns 400, leading CRLF before GET succeeds`() {
+        val (optimizer431, stats431) = createOptimizer()
+        val hugeHeader = "X-Big: " + "a".repeat(260 * 1024)
+        val req431 = ("GET / HTTP/1.1\r\nHost: example.com\r\n$hugeHeader\r\n\r\n")
+            .toByteArray(StandardCharsets.ISO_8859_1)
+        val out431 = ByteArrayOutputStream()
+        val count431 = optimizer431.handleHttpSession(
+            clientIn = ByteArrayInputStream(req431),
+            clientOut = out431,
+            targetHost = "example.com",
+            targetPort = 80,
+            isTls = false,
+            appPackage = "com.example.test"
+        )
+        assertEquals(0, count431)
+        assertTrue(String(out431.toByteArray(), StandardCharsets.ISO_8859_1).startsWith("HTTP/1.1 431"))
+        assertTrue(stats431.events.any { it.startsWith("PROXY_ERROR:example.com") })
+
+        val (optimizer400, stats400) = createOptimizer()
+        val req400 = ("BADREQUESTLINE\r\nHost: example.com\r\n\r\n")
+            .toByteArray(StandardCharsets.ISO_8859_1)
+        val out400 = ByteArrayOutputStream()
+        val count400 = optimizer400.handleHttpSession(
+            clientIn = ByteArrayInputStream(req400),
+            clientOut = out400,
+            targetHost = "example.com",
+            targetPort = 80,
+            isTls = false,
+            appPackage = "com.example.test"
+        )
+        assertEquals(0, count400)
+        assertTrue(String(out400.toByteArray(), StandardCharsets.ISO_8859_1).startsWith("HTTP/1.1 400 Bad Request"))
+        assertTrue(stats400.events.any { it.startsWith("PROXY_ERROR:example.com") })
+
+        val jsBytes = "console.log('ok');".toByteArray(StandardCharsets.UTF_8)
+        val (optimizerLead, statsLead) = createOptimizer(mapOf("localcdn/jquery-3.7.1.min.js" to jsBytes))
+        val reqLead = ("\r\nGET /ajax/libs/jquery/3.7.1/jquery.min.js HTTP/1.1\r\nHost: cdnjs.cloudflare.com\r\nConnection: close\r\n\r\n")
+            .toByteArray(StandardCharsets.ISO_8859_1)
+        val outLead = ByteArrayOutputStream()
+        val countLead = optimizerLead.handleHttpSession(
+            clientIn = ByteArrayInputStream(reqLead),
+            clientOut = outLead,
+            targetHost = "cdnjs.cloudflare.com",
+            targetPort = 443,
+            isTls = true,
+            appPackage = "com.example.test"
+        )
+        assertEquals(1, countLead)
+        assertTrue(String(outLead.toByteArray(), StandardCharsets.ISO_8859_1).startsWith("HTTP/1.1 200 OK"))
+        assertEquals(1L, statsLead.localCdnHits)
+    }
+
+    @Test
+    fun `parseHostFromHeader handles IPv6 bracketed hosts and standard host-port`() {
+        assertEquals("2001:db8::1", HttpTrafficOptimizer.parseHostFromHeader("[2001:db8::1]:8443"))
+        assertEquals("2001:db8::1", HttpTrafficOptimizer.parseHostFromHeader("[2001:db8::1]"))
+        assertEquals("example.com", HttpTrafficOptimizer.parseHostFromHeader("example.com:8443"))
+        assertEquals("example.com", HttpTrafficOptimizer.parseHostFromHeader("example.com"))
+    }
 }

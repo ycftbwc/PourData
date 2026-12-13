@@ -14,6 +14,8 @@ import com.pourdata.app.rules.UrlTrackingParamStripper
 import com.pourdata.app.rules.WebFontFilter
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -24,6 +26,51 @@ import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+
+internal fun StatsRepository.asTrafficStatsSink(): TrafficStatsSink = object : TrafficStatsSink {
+    override fun recordEvent(
+        appPackage: String,
+        host: String,
+        path: String,
+        action: String,
+        reason: String,
+        bytesSaved: Long,
+        latencySavedMs: Long,
+        trackersDelta: Long,
+        localCdnDelta: Long,
+        fontsDelta: Long,
+        paramsDelta: Long,
+        cacheDelta: Long,
+        requestsDelta: Long,
+        headersDelta: Long
+    ) {
+        this@asTrafficStatsSink.recordEvent(
+            appPackage = appPackage,
+            host = host,
+            path = path,
+            action = action,
+            reason = reason,
+            bytesSaved = bytesSaved,
+            latencySavedMs = latencySavedMs,
+            trackersDelta = trackersDelta,
+            localCdnDelta = localCdnDelta,
+            fontsDelta = fontsDelta,
+            paramsDelta = paramsDelta,
+            cacheDelta = cacheDelta,
+            requestsDelta = requestsDelta,
+            headersDelta = headersDelta
+        )
+    }
+
+    override fun recordBypassHost(
+        type: String,
+        host: String,
+        appPackage: String,
+        reason: String
+    ) {
+        this@asTrafficStatsSink.recordBypassHost(type, host, appPackage, reason)
+    }
+}
 
 interface TrafficStatsSink {
     fun recordEvent(
@@ -75,50 +122,7 @@ class HttpTrafficOptimizer(
         webFontFilter = webFontFilter,
         responseCache = responseCache,
         settingsProvider = { settingsRepository.settings.value },
-        statsSink = object : TrafficStatsSink {
-            override fun recordEvent(
-                appPackage: String,
-                host: String,
-                path: String,
-                action: String,
-                reason: String,
-                bytesSaved: Long,
-                latencySavedMs: Long,
-                trackersDelta: Long,
-                localCdnDelta: Long,
-                fontsDelta: Long,
-                paramsDelta: Long,
-                cacheDelta: Long,
-                requestsDelta: Long,
-                headersDelta: Long
-            ) {
-                statsRepository.recordEvent(
-                    appPackage = appPackage,
-                    host = host,
-                    path = path,
-                    action = action,
-                    reason = reason,
-                    bytesSaved = bytesSaved,
-                    latencySavedMs = latencySavedMs,
-                    trackersDelta = trackersDelta,
-                    localCdnDelta = localCdnDelta,
-                    fontsDelta = fontsDelta,
-                    paramsDelta = paramsDelta,
-                    cacheDelta = cacheDelta,
-                    requestsDelta = requestsDelta,
-                    headersDelta = headersDelta
-                )
-            }
-
-            override fun recordBypassHost(
-                type: String,
-                host: String,
-                appPackage: String,
-                reason: String
-            ) {
-                statsRepository.recordBypassHost(type, host, appPackage, reason)
-            }
-        },
+        statsSink = statsRepository.asTrafficStatsSink(),
         protectSocket = protectSocket,
         resolveAlternateIps = resolveAlternateIps
     )
@@ -137,21 +141,77 @@ class HttpTrafficOptimizer(
     ): Int {
         var requestsProcessed = 0
         while (true) {
-            val request = readHttpRequest(clientIn) ?: break
+            val readResult = try {
+                readHttpRequest(clientIn)
+            } catch (e: Exception) {
+                if (e !is EOFException && requestsProcessed == 0) {
+                    statsSink.recordEvent(
+                        appPackage = appPackage,
+                        host = targetHost,
+                        action = "PROXY_ERROR",
+                        reason = "${e.javaClass.simpleName}: ${e.message?.take(120) ?: "client read error"}",
+                        requestsDelta = 1L
+                    )
+                }
+                break
+            }
+            val request = when (readResult) {
+                is HttpRequestReadResult.Eof -> break
+                is HttpRequestReadResult.TooLarge -> {
+                    runCatching {
+                        writeHttpResponse(
+                            clientOut,
+                            "HTTP/1.1 431 Request Header Fields Too Large",
+                            linkedMapOf("Content-Length" to "0", "Connection" to "close"),
+                            ByteArray(0)
+                        )
+                    }
+                    statsSink.recordEvent(
+                        appPackage = appPackage,
+                        host = targetHost,
+                        action = "PROXY_ERROR",
+                        reason = "Request headers exceed ${MAX_HEADER_BYTES / 1024} KB",
+                        requestsDelta = 1L
+                    )
+                    break
+                }
+                is HttpRequestReadResult.Malformed -> {
+                    runCatching {
+                        writeHttpResponse(
+                            clientOut,
+                            "HTTP/1.1 400 Bad Request",
+                            linkedMapOf("Content-Length" to "0", "Connection" to "close"),
+                            ByteArray(0)
+                        )
+                    }
+                    statsSink.recordEvent(
+                        appPackage = appPackage,
+                        host = targetHost,
+                        action = "PROXY_ERROR",
+                        reason = "Malformed HTTP request",
+                        requestsDelta = 1L
+                    )
+                    break
+                }
+                is HttpRequestReadResult.Success -> readResult.request
+            }
             requestsProcessed++
-            val settings = settingsProvider()
             val clientWantsClose = getHeaderCI(request.headers, "Connection")
                 ?.contains("close", ignoreCase = true) == true
             val clientConnectionHeader = if (clientWantsClose) "close" else "keep-alive"
 
             val hostHeader = getHeaderCI(request.headers, "Host")
-                ?.substringBefore(':')
-                ?.trim()
+                ?.let { parseHostFromHeader(it) }
                 ?.takeIf { it.isNotEmpty() }
                 ?: targetHost
 
             var path = request.path
             val scheme = if (isTls) "https" else "http"
+            var upstreamSocket: Socket? = null
+            var shouldCloseAfterResponse = clientWantsClose
+            var responseWritten = false
+            try {
+                val settings = settingsProvider()
 
             // 1. Strip tracking params on GET
             if (settings.urlParamStripperEnabled && request.method.equals("GET", ignoreCase = true)) {
@@ -187,6 +247,7 @@ class HttpTrafficOptimizer(
                         "Connection" to clientConnectionHeader
                     )
                     writeHttpResponse(clientOut, "HTTP/1.1 204 No Content", headers, ByteArray(0))
+                    responseWritten = true
                     statsSink.recordEvent(
                         appPackage = appPackage,
                         host = hostHeader,
@@ -217,6 +278,7 @@ class HttpTrafficOptimizer(
                         setHeaderCI(headers, "X-PourData-Source", "local-cdn")
                         setHeaderCI(headers, "Connection", clientConnectionHeader)
                         writeHttpResponse(clientOut, "HTTP/1.1 200 OK", headers, outBody)
+                        responseWritten = true
                         statsSink.recordEvent(
                             appPackage = appPackage,
                             host = hostHeader,
@@ -249,6 +311,7 @@ class HttpTrafficOptimizer(
                         "Connection" to clientConnectionHeader
                     )
                     writeHttpResponse(clientOut, "HTTP/1.1 204 No Content", headers, ByteArray(0))
+                    responseWritten = true
                     statsSink.recordEvent(
                         appPackage = appPackage,
                         host = hostHeader,
@@ -277,6 +340,7 @@ class HttpTrafficOptimizer(
                     setHeaderCI(outHeaders, "X-PourData-Cache", "HIT")
                     setHeaderCI(outHeaders, "Connection", clientConnectionHeader)
                     writeHttpResponse(clientOut, cached.statusLine, outHeaders, cached.body)
+                    responseWritten = true
                     statsSink.recordEvent(
                         appPackage = appPackage,
                         host = hostHeader,
@@ -341,32 +405,26 @@ class HttpTrafficOptimizer(
                 }
             val candidateIps = listOf(primaryIp) + alternateIps
 
-            var upstreamSocket: Socket? = null
-            var shouldCloseAfterResponse = clientWantsClose
-            var responseWritten = false
-            try {
-                var lastConnectError: Exception? = null
-                for ((idx, candidateIp) in candidateIps.withIndex()) {
-                    val candidateSock = Socket()
-                    try {
-                        if (!protectSocket(candidateSock)) {
-                            try { candidateSock.close() } catch (_: Exception) {}
-                            break
-                        }
-                        val timeout = if (idx == 0) FIRST_CONNECT_TIMEOUT_MS else CONNECT_TIMEOUT_MS
-                        candidateSock.connect(InetSocketAddress(candidateIp, targetPort), timeout)
-                        upstreamSocket = candidateSock
-                        break
-                    } catch (e: Exception) {
-                        lastConnectError = e
+            var lastConnectError: Exception? = null
+            for ((idx, candidateIp) in candidateIps.withIndex()) {
+                val candidateSock = Socket()
+                try {
+                    if (!protectSocket(candidateSock)) {
                         try { candidateSock.close() } catch (_: Exception) {}
+                        lastConnectError = IOException("protectSocket failed for $candidateIp:$targetPort")
+                        continue
                     }
-                }
-                val connectedSocket = upstreamSocket
-                if (connectedSocket == null) {
-                    if (lastConnectError != null) throw lastConnectError
+                    val timeout = if (idx == 0) FIRST_CONNECT_TIMEOUT_MS else CONNECT_TIMEOUT_MS
+                    candidateSock.connect(InetSocketAddress(candidateIp, targetPort), timeout)
+                    upstreamSocket = candidateSock
                     break
+                } catch (e: Exception) {
+                    lastConnectError = e
+                    try { candidateSock.close() } catch (_: Exception) {}
                 }
+            }
+            val connectedSocket = upstreamSocket
+                ?: throw (lastConnectError ?: IOException("No reachable upstream IP for $hostHeader:$targetPort"))
                 connectedSocket.soTimeout = READ_TIMEOUT_MS
 
                 val finalSocket: Socket = if (isTls) {
@@ -409,8 +467,7 @@ class HttpTrafficOptimizer(
                         responseHead = readHttpResponseHead(upIn)
                     }
                     if (responseHead == null) {
-                        shouldCloseAfterResponse = true
-                        return@use
+                        throw IOException("Upstream closed without response headers ($hostHeader)")
                     }
 
                     // Handle 101 Switching Protocols (WebSockets / Upgrade) -> bidirectional raw relay
@@ -661,9 +718,17 @@ class HttpTrafficOptimizer(
                         statusCode = responseHead.statusCode
                     )
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 try { upstreamSocket?.close() } catch (_: Exception) {}
                 shouldCloseAfterResponse = true
+                statsSink.recordEvent(
+                    appPackage = appPackage,
+                    host = hostHeader,
+                    path = path,
+                    action = "PROXY_ERROR",
+                    reason = "${e.javaClass.simpleName}: ${e.message?.take(120) ?: "error"}",
+                    requestsDelta = 1L
+                )
             }
             if (!responseWritten && shouldCloseAfterResponse) {
                 runCatching {
@@ -817,12 +882,33 @@ class HttpTrafficOptimizer(
         }
     }
 
-    private fun readHttpRequest(input: InputStream): HttpRequest? {
-        val headerBlock = readHeaderBlock(input) ?: return null
+    private sealed class HttpRequestReadResult {
+        object Eof : HttpRequestReadResult()
+        data class Success(val request: HttpRequest) : HttpRequestReadResult()
+        object TooLarge : HttpRequestReadResult()
+        object Malformed : HttpRequestReadResult()
+    }
+
+    private sealed class HeaderBlockResult {
+        object Eof : HeaderBlockResult()
+        object TooLarge : HeaderBlockResult()
+        object Malformed : HeaderBlockResult()
+        data class Success(val headerBlock: String) : HeaderBlockResult()
+    }
+
+    private fun readHttpRequest(input: InputStream): HttpRequestReadResult {
+        val headerBlock = when (val res = readHeaderBlockResult(input, allowLeadingEmptyLines = true)) {
+            is HeaderBlockResult.Eof -> return HttpRequestReadResult.Eof
+            is HeaderBlockResult.TooLarge -> return HttpRequestReadResult.TooLarge
+            is HeaderBlockResult.Malformed -> return HttpRequestReadResult.Malformed
+            is HeaderBlockResult.Success -> res.headerBlock
+        }
         val lines = headerBlock.split("\r\n")
-        if (lines.isEmpty()) return null
+        if (lines.isEmpty()) return HttpRequestReadResult.Malformed
         val parts = lines[0].split(' ', limit = 3)
-        if (parts.size < 3) return null
+        if (parts.size < 3 || parts[0].isBlank() || parts[1].isBlank() || !parts[2].startsWith("HTTP/")) {
+            return HttpRequestReadResult.Malformed
+        }
 
         val headers = LinkedHashMap<String, String>()
         for (i in 1 until lines.size) {
@@ -844,7 +930,7 @@ class HttpTrafficOptimizer(
             contentLength > 0 -> readFixedBytes(input, contentLength)
             else -> ByteArray(0)
         }
-        return HttpRequest(parts[0], parts[1], parts[2], headers, body)
+        return HttpRequestReadResult.Success(HttpRequest(parts[0], parts[1], parts[2], headers, body))
     }
 
     private fun readHttpResponseHead(input: InputStream): HttpResponseHead? {
@@ -1040,13 +1126,38 @@ class HttpTrafficOptimizer(
     }
 
     private fun readHeaderBlock(input: InputStream): String? {
+        return (readHeaderBlockResult(input, allowLeadingEmptyLines = false) as? HeaderBlockResult.Success)?.headerBlock
+    }
+
+    private fun readHeaderBlockResult(input: InputStream, allowLeadingEmptyLines: Boolean): HeaderBlockResult {
         val baos = ByteArrayOutputStream()
         var prev3 = 0
         var prev2 = 0
         var prev1 = 0
+        var emptyLinesSkipped = 0
         while (true) {
             val b = input.read()
-            if (b == -1) return null
+            if (b == -1) {
+                return if (baos.size() == 0) HeaderBlockResult.Eof else HeaderBlockResult.Malformed
+            }
+            if (baos.size() == 0 && allowLeadingEmptyLines && emptyLinesSkipped < 4) {
+                if (b == '\r'.code) {
+                    val next = input.read()
+                    if (next == -1) return HeaderBlockResult.Malformed
+                    if (next == '\n'.code) {
+                        emptyLinesSkipped++
+                        continue
+                    }
+                    baos.write(b)
+                    baos.write(next)
+                    prev2 = b
+                    prev1 = next
+                    continue
+                } else if (b == '\n'.code) {
+                    emptyLinesSkipped++
+                    continue
+                }
+            }
             baos.write(b)
             if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
                 break
@@ -1054,9 +1165,11 @@ class HttpTrafficOptimizer(
             prev3 = prev2
             prev2 = prev1
             prev1 = b
-            if (baos.size() > MAX_HEADER_BYTES) return null
+            if (baos.size() > MAX_HEADER_BYTES) return HeaderBlockResult.TooLarge
         }
-        return baos.toString(StandardCharsets.ISO_8859_1.name()).trimEnd('\r', '\n')
+        return HeaderBlockResult.Success(
+            baos.toString(StandardCharsets.ISO_8859_1.name()).trimEnd('\r', '\n')
+        )
     }
 
     private fun readFixedBytes(input: InputStream, length: Int): ByteArray {
@@ -1131,10 +1244,19 @@ class HttpTrafficOptimizer(
         private const val FIRST_CONNECT_TIMEOUT_MS = 5_000
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 20_000
-        private const val MAX_HEADER_BYTES = 64 * 1024
+        private const val MAX_HEADER_BYTES = 256 * 1024
         private const val MIN_IMAGE_RECOMPRESS_BYTES = 24 * 1024
         private const val MAX_BUFFER_BODY_BYTES = 512 * 1024
         private const val STREAM_BUFFER_BYTES = 8192
+
+        internal fun parseHostFromHeader(rawHost: String): String {
+            val trimmed = rawHost.trim()
+            if (trimmed.startsWith("[")) {
+                val endBracket = trimmed.indexOf(']')
+                return if (endBracket > 1) trimmed.substring(1, endBracket) else trimmed
+            }
+            return trimmed.substringBefore(':')
+        }
 
         internal fun isWebSocketOrUpgradeRequest(headers: Map<String, String>): Boolean {
             val upgrade = headers.entries.firstOrNull { it.key.equals("Upgrade", ignoreCase = true) }?.value

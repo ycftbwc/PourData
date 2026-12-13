@@ -226,11 +226,12 @@ class PourDataVpnService : VpnService() {
             certPinningBypassManager = container.certPinningBypassManager,
             httpTrafficOptimizer = container.createHttpTrafficOptimizer(
                 protectSocket = { socket -> protect(socket) },
-                resolveAlternateIps = { host -> resolvedHostIps[host.lowercase()] ?: emptyList() }
+                resolveAlternateIps = { host -> resolveHostCandidates(host) }
             ),
             protectSocket = { socket -> protect(socket) },
             isSystemCaVerified = { isSystemCaVerified },
-            ioDispatcher = ioDispatcher
+            ioDispatcher = ioDispatcher,
+            resolveAlternateIps = { host -> resolveHostCandidates(host) }
         )
         proxy.start()
         localProxyServer = proxy
@@ -576,6 +577,20 @@ class PourDataVpnService : VpnService() {
             (existing + addrs).distinct()
         }
         resolvedHostIps[host] = merged
+    }
+
+    private fun resolveHostCandidates(host: String): List<InetAddress> {
+        val trimmed = host.trim()
+        if (trimmed.isBlank() || trimmed.contains(':') || trimmed.all { it.isDigit() || it == '.' }) {
+            return emptyList()
+        }
+        val cached = resolvedHostIps[trimmed.lowercase()]
+        if (!cached.isNullOrEmpty()) {
+            return cached
+        }
+        return runCatching { InetAddress.getAllByName(trimmed).toList() }
+            .getOrDefault(emptyList())
+            .filter { ipv6Enabled || it !is java.net.Inet6Address }
     }
 
     private fun captureSystemDnsServers(): List<String> {

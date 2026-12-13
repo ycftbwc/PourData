@@ -92,14 +92,21 @@ fun DiagnosticsBackupScreen(
     var importJsonInput by remember { mutableStateOf("") }
     var importFeedback by remember { mutableStateOf<String?>(null) }
 
-    val logFilters = listOf("All", "Blocked", "LocalCDN", "Bypassed", "Passthrough", "Cached")
+    val logFilters = listOf("All", "Optimized", "Blocked", "LocalCDN", "Bypassed", "Passthrough", "Cached")
     var selectedLogFilter by remember { mutableStateOf("All") }
 
     val filteredLogs = remember(recentLogs, selectedLogFilter) {
-        if (selectedLogFilter == "All") {
-            recentLogs
-        } else {
-            recentLogs.filter { it.action.equals(selectedLogFilter, ignoreCase = true) }
+        when (selectedLogFilter) {
+            "All" -> recentLogs
+            "Optimized" -> recentLogs.filter {
+                it.action == "OPTIMIZED" || it.action == "PARAMS_STRIPPED" || it.action == "IMAGE_RECOMPRESSED"
+            }
+            "Blocked" -> recentLogs.filter { it.action == "BLOCKED" || it.action == "FONT_DROPPED" }
+            "LocalCDN" -> recentLogs.filter { it.action == "LOCAL_CDN_HIT" }
+            "Bypassed" -> recentLogs.filter { it.action == "BYPASSED" }
+            "Passthrough" -> recentLogs.filter { it.action == "PASSTHROUGH" }
+            "Cached" -> recentLogs.filter { it.action == "CACHE_HIT" }
+            else -> recentLogs
         }
     }
 
@@ -471,7 +478,7 @@ fun DiagnosticsBackupScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Live Connection Log",
+                        text = "Live Connection Log (${filteredLogs.size})",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )

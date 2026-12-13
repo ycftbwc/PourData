@@ -94,7 +94,8 @@ class HttpTrafficOptimizer(
                     reason = cdnResp.libraryName,
                     bytesSaved = cdnResp.body.size.toLong(),
                     latencySavedMs = 45L,
-                    localCdnDelta = 1L
+                    localCdnDelta = 1L,
+                    requestsDelta = 1L
                 )
                 return
             }
@@ -125,7 +126,8 @@ class HttpTrafficOptimizer(
                     reason = fontDecision.reason,
                     bytesSaved = 32_768L,
                     latencySavedMs = 30L,
-                    fontsDelta = 1L
+                    fontsDelta = 1L,
+                    requestsDelta = 1L
                 )
                 return
             }
@@ -151,16 +153,17 @@ class HttpTrafficOptimizer(
                     reason = "Served from LocalResponseCache",
                     bytesSaved = cached.body.size.toLong(),
                     latencySavedMs = 35L,
-                    cacheDelta = 1L
+                    cacheDelta = 1L,
+                    requestsDelta = 1L
                 )
                 return
             }
         }
 
         // 5. Cloudflare request-level check
-        if (settings.autoBypassCloudflare &&
+        val isCloudflareRequestBypass = settings.autoBypassCloudflare &&
             cloudflareBypassDetector.shouldBypassRequest(hostHeader, path, request.headers)
-        ) {
+        if (isCloudflareRequestBypass) {
             statsRepository.recordBypassHost(
                 type = "CLOUDFLARE",
                 host = hostHeader,
@@ -170,7 +173,7 @@ class HttpTrafficOptimizer(
         }
 
         // 6. Optimize headers (preserving native User-Agent)
-        val outboundHeaders = if (settings.headerOptimizationEnabled) {
+        val outboundHeaders = if (settings.headerOptimizationEnabled && !isCloudflareRequestBypass) {
             headerOptimizer.optimizeRequestHeaders(
                 headers = request.headers,
                 path = path,
@@ -243,9 +246,11 @@ class HttpTrafficOptimizer(
 
                 var finalBody = response.body
                 val finalHeaders = LinkedHashMap(response.headers)
+                var imageRecompressed = false
 
                 // Optional image recompression
                 if (settings.imageRecompressionEnabled &&
+                    !isCloudflareRequestBypass &&
                     !isStreaming &&
                     response.statusCode == 200 &&
                     contentType != null &&
@@ -258,19 +263,22 @@ class HttpTrafficOptimizer(
                         finalBody = recompressed
                         finalHeaders["Content-Length"] = finalBody.size.toString()
                         finalHeaders["X-PourData-Image-Saved"] = saved.toString()
+                        imageRecompressed = true
                         statsRepository.recordEvent(
                             appPackage = appPackage,
                             host = hostHeader,
                             path = path,
                             action = "IMAGE_RECOMPRESSED",
                             reason = contentType,
-                            bytesSaved = saved
+                            bytesSaved = saved,
+                            requestsDelta = 1L
                         )
                     }
                 }
 
                 // Store in LocalResponseCache if cacheable
                 if (settings.localResponseCacheEnabled &&
+                    !isCloudflareRequestBypass &&
                     !isStreaming &&
                     request.method.equals("GET", ignoreCase = true) &&
                     response.statusCode == 200
@@ -282,6 +290,38 @@ class HttpTrafficOptimizer(
                 finalHeaders["Connection"] = "close"
                 finalHeaders.remove("Transfer-Encoding")
                 writeHttpResponse(clientOut, response.statusLine, finalHeaders, finalBody)
+
+                if (isCloudflareRequestBypass) {
+                    statsRepository.recordEvent(
+                        appPackage = appPackage,
+                        host = hostHeader,
+                        path = path,
+                        action = "BYPASSED",
+                        reason = "Cloudflare request challenge/cookie",
+                        requestsDelta = 1L
+                    )
+                } else if (!imageRecompressed) {
+                    if (settings.headerOptimizationEnabled) {
+                        statsRepository.recordEvent(
+                            appPackage = appPackage,
+                            host = hostHeader,
+                            path = path,
+                            action = "OPTIMIZED",
+                            reason = "${request.method} ${response.statusCode} (Save-Data)",
+                            requestsDelta = 1L,
+                            headersDelta = 1L
+                        )
+                    } else {
+                        statsRepository.recordEvent(
+                            appPackage = appPackage,
+                            host = hostHeader,
+                            path = path,
+                            action = "PASSTHROUGH",
+                            reason = "${request.method} ${response.statusCode}",
+                            requestsDelta = 1L
+                        )
+                    }
+                }
             }
         } catch (_: Exception) {
             // Upstream failed or client closed

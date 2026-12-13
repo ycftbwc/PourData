@@ -124,6 +124,20 @@ class LocalTlsProxyServer(
                 (settings.autoBypassCertPinning && certPinningBypassManager.shouldBypassTls(appPackage, sni))
 
             if (shouldBypass) {
+                val bypassReason = when {
+                    !settings.deepOptimizationEnabled -> "Deep optimization off"
+                    TlsClientHelloInspector.isNonHttpPort(targetPort) -> "Non-HTTP port $targetPort"
+                    isNonHttpAlpn -> "Non-HTTP ALPN"
+                    settings.autoBypassCloudflare && cloudflareBypassDetector.isCachedBypassHost(sni) -> "Cloudflare bypass cache"
+                    else -> "Cert pinning bypass"
+                }
+                statsRepository.recordEvent(
+                    appPackage = appPackage,
+                    host = sni,
+                    action = if (settings.deepOptimizationEnabled) "BYPASSED" else "PASSTHROUGH",
+                    reason = bypassReason,
+                    requestsDelta = 1L
+                )
                 rawPassthrough(pushbackIn, client.getOutputStream(), targetHost, targetPort)
                 return
             }
@@ -184,6 +198,13 @@ class LocalTlsProxyServer(
                     appPackage = appPackage
                 )
             } else {
+                statsRepository.recordEvent(
+                    appPackage = appPackage,
+                    host = sni,
+                    action = "PASSTHROUGH",
+                    reason = "Non-HTTP TCP stream",
+                    requestsDelta = 1L
+                )
                 rawPassthrough(pushbackIn, client.getOutputStream(), targetHost, targetPort)
             }
         }

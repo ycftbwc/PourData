@@ -22,6 +22,7 @@ class StatsRepository(private val db: PourDataDatabase) {
 
     val last14Days: Flow<List<DailyStatEntity>> = db.dailyStatDao().getLast14Days()
     val recentLogs: Flow<List<ConnectionLogEntity>> = db.connectionLogDao().getRecentLogs()
+    val totalLogCount: Flow<Int> = db.connectionLogDao().getTotalCount()
     val topApps: Flow<List<TopSavingItem>> = db.connectionLogDao().getTopSavingApps()
     val topDomains: Flow<List<TopSavingItem>> = db.connectionLogDao().getTopSavingDomains()
     val bypassHosts: Flow<List<BypassHostEntity>> = db.bypassHostDao().observeAll()
@@ -41,7 +42,9 @@ class StatsRepository(private val db: PourDataDatabase) {
         localCdnDelta: Long = 0L,
         fontsDelta: Long = 0L,
         paramsDelta: Long = 0L,
-        cacheDelta: Long = 0L
+        cacheDelta: Long = 0L,
+        requestsDelta: Long = 0L,
+        headersDelta: Long = 0L
     ) {
         _sessionStats.update { current ->
             current.copy(
@@ -51,7 +54,9 @@ class StatsRepository(private val db: PourDataDatabase) {
                 localCdnHits = current.localCdnHits + localCdnDelta,
                 fontsDropped = current.fontsDropped + fontsDelta,
                 paramsStripped = current.paramsStripped + paramsDelta,
-                cacheHits = current.cacheHits + cacheDelta
+                cacheHits = current.cacheHits + cacheDelta,
+                totalRequests = current.totalRequests + requestsDelta,
+                headersOptimized = current.headersOptimized + headersDelta
             )
         }
 

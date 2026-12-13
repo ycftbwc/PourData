@@ -250,7 +250,8 @@ class PourDataVpnService : VpnService() {
                         appPackage = appPackage,
                         host = packetInfo.dstAddress.hostAddress ?: "unknown",
                         action = "BLOCKED",
-                        reason = "Metered firewall"
+                        reason = "Metered firewall",
+                        requestsDelta = 1L
                     )
                     continue
                 }
@@ -283,7 +284,8 @@ class PourDataVpnService : VpnService() {
                                 reason = if (decision.isDohEndpoint) "DoH endpoint blocked" else "DNS sinkhole (${decision.matchedRule ?: "rule"})",
                                 bytesSaved = 18_432L,
                                 latencySavedMs = 35L,
-                                trackersDelta = 1L
+                                trackersDelta = 1L,
+                                requestsDelta = 1L
                             )
                             continue
                         } else {
@@ -321,7 +323,8 @@ class PourDataVpnService : VpnService() {
                         appPackage = appPackage,
                         host = packetInfo.dstAddress.hostAddress ?: "dot",
                         action = "BLOCKED",
-                        reason = "DoT blocked (port 853)"
+                        reason = "DoT blocked (port 853)",
+                        requestsDelta = 1L
                     )
                     continue
                 }

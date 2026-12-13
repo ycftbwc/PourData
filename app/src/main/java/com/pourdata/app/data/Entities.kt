@@ -78,5 +78,7 @@ data class SessionStats(
     val localCdnHits: Long = 0L,
     val fontsDropped: Long = 0L,
     val paramsStripped: Long = 0L,
-    val cacheHits: Long = 0L
+    val cacheHits: Long = 0L,
+    val totalRequests: Long = 0L,
+    val headersOptimized: Long = 0L
 )

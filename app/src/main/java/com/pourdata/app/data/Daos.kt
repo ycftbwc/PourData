@@ -36,6 +36,9 @@ interface ConnectionLogDao {
     @Query("SELECT * FROM connection_logs ORDER BY timestampMs DESC, id DESC LIMIT :limit")
     fun getRecentLogs(limit: Int = 200): Flow<List<ConnectionLogEntity>>
 
+    @Query("SELECT COUNT(*) FROM connection_logs")
+    fun getTotalCount(): Flow<Int>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(log: ConnectionLogEntity)
 

@@ -247,9 +247,38 @@ fun DashboardScreen(
                     icon = Icons.Rounded.LinkOff,
                     modifier = Modifier.fillMaxWidth()
                 )
+                StatCard(
+                    title = "Requests",
+                    value = sessionStats.totalRequests.toString(),
+                    icon = Icons.Rounded.Bolt,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                StatCard(
+                    title = "Headers Optimized",
+                    value = sessionStats.headersOptimized.toString(),
+                    icon = Icons.Rounded.DataSaverOn,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    StatCard(
+                        title = "Requests",
+                        value = sessionStats.totalRequests.toString(),
+                        icon = Icons.Rounded.Bolt,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StatCard(
+                        title = "Headers Optimized",
+                        value = sessionStats.headersOptimized.toString(),
+                        icon = Icons.Rounded.DataSaverOn,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)

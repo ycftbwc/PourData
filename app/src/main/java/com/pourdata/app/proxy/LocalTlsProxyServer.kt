@@ -18,7 +18,8 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.io.PushbackInputStream
+import java.io.ByteArrayInputStream
+import java.io.SequenceInputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -180,10 +181,10 @@ class LocalTlsProxyServer(
                 client.soTimeout = 15_000
             } catch (_: Exception) {
             }
-            val pushbackIn = PushbackInputStream(client.getInputStream(), PEEK_BUFFER_SIZE)
+            val clientRawIn = client.getInputStream()
             val peekBuf = ByteArray(PEEK_BUFFER_SIZE)
             var peekLen = try {
-                pushbackIn.read(peekBuf)
+                clientRawIn.read(peekBuf)
             } catch (_: Exception) {
                 -1
             }
@@ -191,7 +192,7 @@ class LocalTlsProxyServer(
             if (peekBuf[0] == 0x16.toByte()) {
                 while (peekLen < 5) {
                     val n = try {
-                        pushbackIn.read(peekBuf, peekLen, 5 - peekLen)
+                        clientRawIn.read(peekBuf, peekLen, 5 - peekLen)
                     } catch (_: Exception) {
                         -1
                     }
@@ -203,7 +204,7 @@ class LocalTlsProxyServer(
                     val targetLen = recordLen.coerceAtMost(PEEK_BUFFER_SIZE)
                     while (peekLen < targetLen) {
                         val n = try {
-                            pushbackIn.read(peekBuf, peekLen, targetLen - peekLen)
+                            clientRawIn.read(peekBuf, peekLen, targetLen - peekLen)
                         } catch (_: Exception) {
                             -1
                         }
@@ -216,7 +217,6 @@ class LocalTlsProxyServer(
                 client.soTimeout = 0
             } catch (_: Exception) {
             }
-            pushbackIn.unread(peekBuf, 0, peekLen)
 
             val helloInfo = TlsClientHelloInspector.inspectClientHello(peekBuf, peekLen)
             val isPlainHttpPeek = !helloInfo.isTls && TlsClientHelloInspector.isLikelyHttpPlaintext(peekBuf, peekLen)
@@ -254,7 +254,9 @@ class LocalTlsProxyServer(
                 val isPlainHttp = isPlainHttpPeek
                 rawPassthrough(
                     client = client,
-                    clientIn = pushbackIn,
+                    initialBytes = peekBuf,
+                    initialLen = peekLen,
+                    clientIn = clientRawIn,
                     clientOut = client.getOutputStream(),
                     targetHost = targetHost,
                     targetPort = targetPort,
@@ -288,7 +290,6 @@ class LocalTlsProxyServer(
                     bridgeOut.write(peekBuf, 0, peekLen)
                     bridgeOut.flush()
 
-                    val clientRawIn = client.getInputStream()
                     val clientOut = client.getOutputStream()
 
                     val t1 = Thread {
@@ -334,8 +335,9 @@ class LocalTlsProxyServer(
                 } catch (_: Exception) {
                 }
                 try {
+                    val replayIn = SequenceInputStream(ByteArrayInputStream(peekBuf, 0, peekLen), clientRawIn)
                     httpTrafficOptimizer.handleHttpSession(
-                        clientIn = pushbackIn,
+                        clientIn = replayIn,
                         clientOut = client.getOutputStream(),
                         targetHost = targetHost,
                         targetPort = targetPort,
@@ -361,7 +363,9 @@ class LocalTlsProxyServer(
                 )
                 rawPassthrough(
                     client = client,
-                    clientIn = pushbackIn,
+                    initialBytes = peekBuf,
+                    initialLen = peekLen,
+                    clientIn = clientRawIn,
                     clientOut = client.getOutputStream(),
                     targetHost = targetHost,
                     targetPort = targetPort,
@@ -485,6 +489,8 @@ class LocalTlsProxyServer(
 
     private fun rawPassthrough(
         client: Socket,
+        initialBytes: ByteArray,
+        initialLen: Int,
         clientIn: InputStream,
         clientOut: OutputStream,
         targetHost: String,
@@ -549,11 +555,22 @@ class LocalTlsProxyServer(
             connected.use { up ->
                 val upIn = up.getInputStream()
                 val upOut = up.getOutputStream()
+                if (initialLen > 0) {
+                    upOut.write(initialBytes, 0, initialLen)
+                    upOut.flush()
+                }
 
                 val t1 = Thread {
+                    val buf = ByteArray(8192)
                     try {
-                        clientIn.copyTo(upOut)
-                        upOut.flush()
+                        while (true) {
+                            val n = clientIn.read(buf)
+                            if (n == -1) break
+                            if (n > 0) {
+                                upOut.write(buf, 0, n)
+                                upOut.flush()
+                            }
+                        }
                     } catch (_: Exception) {
                     } finally {
                         try {
@@ -564,9 +581,16 @@ class LocalTlsProxyServer(
                 }
                 t1.start()
 
+                val buf = ByteArray(8192)
                 try {
-                    upIn.copyTo(clientOut)
-                    clientOut.flush()
+                    while (true) {
+                        val n = upIn.read(buf)
+                        if (n == -1) break
+                        if (n > 0) {
+                            clientOut.write(buf, 0, n)
+                            clientOut.flush()
+                        }
+                    }
                 } catch (_: Exception) {
                 } finally {
                     try {
@@ -575,7 +599,7 @@ class LocalTlsProxyServer(
                     }
                 }
 
-                t1.join(2_000)
+                t1.join(250)
             }
         } catch (e: Exception) {
             runCatching { upstream?.close() }

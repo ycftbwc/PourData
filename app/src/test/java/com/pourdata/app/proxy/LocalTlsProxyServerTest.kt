@@ -195,7 +195,7 @@ class LocalTlsProxyServerTest {
             }),
             webFontFilter = WebFontFilter(),
             responseCache = LocalResponseCache(cacheDir),
-            settingsProvider = { AppSettings() },
+            settingsProvider = { AppSettings(deepOptimizationEnabled = true) },
             statsSink = statsSink,
             protectSocket = { true }
         )
@@ -205,7 +205,7 @@ class LocalTlsProxyServerTest {
             cloudflareBypassDetector = CloudflareBypassDetector(),
             certPinningBypassManager = CertPinningBypassManager(),
             httpTrafficOptimizer = optimizer,
-            settingsProvider = { AppSettings() },
+            settingsProvider = { AppSettings(deepOptimizationEnabled = true) },
             statsSink = statsSink,
             protectSocket = { true }
         )
@@ -284,7 +284,7 @@ class LocalTlsProxyServerTest {
             localCdnEngine = LocalCdnEngine(AssetProvider { null }),
             webFontFilter = WebFontFilter(),
             responseCache = LocalResponseCache(cacheDir),
-            settingsProvider = { AppSettings() },
+            settingsProvider = { AppSettings(deepOptimizationEnabled = true) },
             statsSink = statsSink,
             protectSocket = { true }
         )
@@ -294,7 +294,7 @@ class LocalTlsProxyServerTest {
             cloudflareBypassDetector = CloudflareBypassDetector(),
             certPinningBypassManager = CertPinningBypassManager(),
             httpTrafficOptimizer = optimizer,
-            settingsProvider = { AppSettings() },
+            settingsProvider = { AppSettings(deepOptimizationEnabled = true) },
             statsSink = statsSink,
             protectSocket = { true }
         )
@@ -427,6 +427,83 @@ class LocalTlsProxyServerTest {
             }
         } finally {
             runCatching { upstream.close() }
+            proxy.stop()
+        }
+    }
+    @Test
+    fun `tls rawPassthrough forwards ClientHello immediately without PushbackInputStream deadlock`() {
+        val tlsHost = "bypass-tls.example.com"
+        val (serverCtx, clientCtx) = createTestSslContexts(tlsHost)
+        val cacheDir = Files.createTempDirectory("pourdata_proxy_tls_passthrough").toFile()
+        tempDirs.add(cacheDir)
+        val statsSink = RecordingStatsSink()
+
+        val upstreamSs = serverCtx.serverSocketFactory.createServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val upstreamPort = upstreamSs.localPort
+        val serverThread = thread(start = true) {
+            (upstreamSs.accept() as SSLSocket).use { s ->
+                s.soTimeout = 5_000
+                s.startHandshake()
+                val inp = s.getInputStream()
+                val buf = ByteArrayOutputStream()
+                while (true) {
+                    val b = inp.read()
+                    if (b == -1) break
+                    buf.write(b)
+                    if (buf.toString(StandardCharsets.ISO_8859_1.name()).endsWith("\r\n\r\n")) break
+                }
+                s.getOutputStream().write(
+                    ("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nBYPASS_TLS")
+                        .toByteArray(StandardCharsets.ISO_8859_1)
+                )
+                s.getOutputStream().flush()
+            }
+        }
+
+        val optimizer = HttpTrafficOptimizer(
+            cloudflareBypassDetector = CloudflareBypassDetector(),
+            certPinningBypassManager = CertPinningBypassManager(),
+            localCdnEngine = LocalCdnEngine(AssetProvider { null }),
+            webFontFilter = WebFontFilter(),
+            responseCache = LocalResponseCache(cacheDir),
+            settingsProvider = { AppSettings(deepOptimizationEnabled = false) },
+            statsSink = statsSink,
+            protectSocket = { true }
+        )
+        val proxy = LocalTlsProxyServer(
+            createServerSslContext = { serverCtx },
+            cloudflareBypassDetector = CloudflareBypassDetector(),
+            certPinningBypassManager = CertPinningBypassManager(),
+            httpTrafficOptimizer = optimizer,
+            settingsProvider = { AppSettings(deepOptimizationEnabled = false) },
+            statsSink = statsSink,
+            protectSocket = { true }
+        )
+        val proxyPort = proxy.start()
+        try {
+            val rawClient = Socket()
+            rawClient.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+            proxy.registerConnectionMeta(rawClient.localPort, "127.0.0.1", upstreamPort, "com.android.chrome")
+            rawClient.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), proxyPort), 3_000)
+
+            val tlsClient = clientCtx.socketFactory.createSocket(rawClient, tlsHost, upstreamPort, true) as SSLSocket
+            tlsClient.sslParameters = tlsClient.sslParameters.apply {
+                serverNames = listOf(SNIHostName(tlsHost))
+            }
+            tlsClient.soTimeout = 5_000
+            tlsClient.use { tls ->
+                tls.startHandshake()
+                tls.getOutputStream().write(
+                    ("GET /ping HTTP/1.1\r\nHost: $tlsHost\r\nConnection: close\r\n\r\n")
+                        .toByteArray(StandardCharsets.ISO_8859_1)
+                )
+                tls.getOutputStream().flush()
+                val resp = readAllWithTrace(tls.getInputStream(), statsSink, "tls_passthrough")
+                assertTrue("Expected BYPASS_TLS, got: $resp", resp.startsWith("HTTP/1.1 200 OK") && resp.endsWith("BYPASS_TLS"))
+            }
+            serverThread.join(2_000)
+        } finally {
+            runCatching { upstreamSs.close() }
             proxy.stop()
         }
     }

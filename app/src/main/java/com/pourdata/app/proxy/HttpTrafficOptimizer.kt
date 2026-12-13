@@ -315,6 +315,9 @@ class HttpTrafficOptimizer(
             if (clientAcceptEncoding != null && clientAcceptEncoding.contains("gzip", ignoreCase = true)) {
                 setHeaderCI(outboundHeaders, "Accept-Encoding", "gzip")
             }
+            if (settings.dropQuicInDeepMode) {
+                removeHeaderCI(outboundHeaders, "Alt-Used")
+            }
 
             // 7. Forward upstream
             val upstreamSocket = Socket()
@@ -436,6 +439,10 @@ class HttpTrafficOptimizer(
                                 requestsDelta = 1L
                             )
                         }
+                    }
+
+                    if (settings.dropQuicInDeepMode) {
+                        removeHeaderCI(finalHeaders, "Alt-Svc")
                     }
 
                     // Store in LocalResponseCache if cacheable

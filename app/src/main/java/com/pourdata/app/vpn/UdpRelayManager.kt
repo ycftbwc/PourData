@@ -3,6 +3,7 @@ package com.pourdata.app.vpn
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -28,6 +29,8 @@ class UdpRelayManager(
         val key: SessionKey,
         val templatePacket: IpPacketInfo,
         val socket: DatagramSocket,
+        val outboundChannel: Channel<ByteArray> = Channel(Channel.UNLIMITED),
+        @Volatile var writerJob: Job? = null,
         @Volatile var readerJob: Job? = null,
         val lastActivityMs: AtomicLong = AtomicLong(System.currentTimeMillis())
     )
@@ -56,26 +59,7 @@ class UdpRelayManager(
             session = createSession(key, packetInfo) ?: return
         }
         session.lastActivityMs.set(System.currentTimeMillis())
-
-        scope.launch(Dispatchers.IO) {
-            try {
-                val datagram = DatagramPacket(
-                    payload,
-                    payload.size,
-                    packetInfo.dstAddress,
-                    packetInfo.dstPort
-                )
-                session.socket.send(datagram)
-            } catch (_: IOException) {
-                if (sessions.remove(key, session)) {
-                    closeSession(session)
-                }
-            } catch (_: SecurityException) {
-                if (sessions.remove(key, session)) {
-                    closeSession(session)
-                }
-            }
-        }
+        session.outboundChannel.trySend(payload)
     }
 
     private fun createSession(key: SessionKey, templatePacket: IpPacketInfo): UdpSession? {
@@ -99,6 +83,28 @@ class UdpRelayManager(
         if (existing != null) {
             socket.close()
             return existing
+        }
+
+        session.writerJob = scope.launch(Dispatchers.IO) {
+            try {
+                for (payload in session.outboundChannel) {
+                    val datagram = DatagramPacket(
+                        payload,
+                        payload.size,
+                        templatePacket.dstAddress,
+                        templatePacket.dstPort
+                    )
+                    socket.send(datagram)
+                }
+            } catch (_: IOException) {
+                if (sessions.remove(key, session)) {
+                    closeSession(session)
+                }
+            } catch (_: SecurityException) {
+                if (sessions.remove(key, session)) {
+                    closeSession(session)
+                }
+            }
         }
 
         session.readerJob = scope.launch(Dispatchers.IO) {
@@ -127,6 +133,8 @@ class UdpRelayManager(
     }
 
     private fun closeSession(session: UdpSession) {
+        session.outboundChannel.close()
+        session.writerJob?.cancel()
         session.readerJob?.cancel()
         try {
             session.socket.close()
@@ -162,7 +170,7 @@ class UdpRelayManager(
     }
 
     companion object {
-        private const val MAX_UDP_PAYLOAD = 32767
+        private const val MAX_UDP_PAYLOAD = 1452
         private const val REAPER_INTERVAL_MS = 10_000L
         private const val IDLE_TIMEOUT_MS = 30_000L
     }

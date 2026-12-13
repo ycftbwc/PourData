@@ -288,4 +288,48 @@ class HttpTrafficOptimizerTest {
         val rawStr = String(clientOut.toByteArray(), StandardCharsets.ISO_8859_1)
         assertTrue(rawStr.contains("HTTP/1.1 502 Bad Gateway"))
     }
+
+    @Test
+    fun `strips Alt-Svc response header when dropQuicInDeepMode is true`() {
+        val (optimizer, _) = createOptimizer(
+            OptimizationSettings(dropQuicInDeepMode = true, localResponseCacheEnabled = false)
+        )
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = Thread {
+            server.accept().use { s ->
+                val reader = s.getInputStream().bufferedReader(StandardCharsets.ISO_8859_1)
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                }
+                val resp = ("HTTP/1.1 200 OK\r\n" +
+                    "Content-Length: 2\r\n" +
+                    "Alt-Svc: h3=\":443\"; ma=86400\r\n" +
+                    "Connection: close\r\n\r\nOK").toByteArray(StandardCharsets.ISO_8859_1)
+                s.getOutputStream().write(resp)
+                s.getOutputStream().flush()
+            }
+        }
+        serverThread.start()
+
+        val requests = "GET /quic HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            .toByteArray(StandardCharsets.ISO_8859_1)
+        val clientOut = ByteArrayOutputStream()
+        val count = optimizer.handleHttpSession(
+            clientIn = ByteArrayInputStream(requests),
+            clientOut = clientOut,
+            targetHost = "127.0.0.1",
+            targetPort = port,
+            isTls = false,
+            appPackage = "com.example.test"
+        )
+        serverThread.join(2000)
+        server.close()
+
+        assertEquals(1, count)
+        val rawStr = String(clientOut.toByteArray(), StandardCharsets.ISO_8859_1)
+        assertTrue(rawStr.contains("HTTP/1.1 200 OK"))
+        assertTrue(!rawStr.contains("Alt-Svc", ignoreCase = true))
+    }
 }

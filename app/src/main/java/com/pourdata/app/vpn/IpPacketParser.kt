@@ -380,6 +380,62 @@ object IpPacketParser {
         }
     }
 
+    fun buildIcmpUnreachablePacket(
+        packetInfo: IpPacketInfo,
+        rawPacket: ByteArray,
+        rawLength: Int
+    ): ByteArray? {
+        val srcBytes = packetInfo.dstAddress.address
+        val dstBytes = packetInfo.srcAddress.address
+        return when (packetInfo.version) {
+            4 -> {
+                if (srcBytes.size != 4 || dstBytes.size != 4) return null
+                val quotedLen = minOf(packetInfo.headerLength + 8, packetInfo.totalLength, rawLength)
+                if (quotedLen <= 0) return null
+                val icmpLen = 8 + quotedLen
+                val totalLen = 20 + icmpLen
+                val out = ByteArray(totalLen)
+                out[0] = 0x45.toByte()
+                writeUInt16(out, 2, totalLen)
+                out[8] = 64.toByte()
+                out[9] = 1.toByte()
+                System.arraycopy(srcBytes, 0, out, 12, 4)
+                System.arraycopy(dstBytes, 0, out, 16, 4)
+                val ipChecksum = computeChecksum(out, 0, 20)
+                writeUInt16(out, 10, ipChecksum)
+
+                out[20] = 3.toByte()
+                out[21] = 3.toByte()
+                System.arraycopy(rawPacket, 0, out, 28, quotedLen)
+                val icmpChecksum = computeChecksum(out, 20, icmpLen)
+                writeUInt16(out, 22, icmpChecksum)
+                out
+            }
+            6 -> {
+                if (srcBytes.size != 16 || dstBytes.size != 16) return null
+                val quotedLen = minOf(packetInfo.totalLength, rawLength, 1232)
+                if (quotedLen <= 0) return null
+                val icmpLen = 8 + quotedLen
+                val totalLen = 40 + icmpLen
+                val out = ByteArray(totalLen)
+                out[0] = 0x60.toByte()
+                writeUInt16(out, 4, icmpLen)
+                out[6] = 58.toByte()
+                out[7] = 64.toByte()
+                System.arraycopy(srcBytes, 0, out, 8, 16)
+                System.arraycopy(dstBytes, 0, out, 24, 16)
+
+                out[40] = 1.toByte()
+                out[41] = 4.toByte()
+                System.arraycopy(rawPacket, 0, out, 48, quotedLen)
+                val icmpChecksum = computeTransportChecksumIpv6(srcBytes, dstBytes, 58, out, 40, icmpLen)
+                writeUInt16(out, 42, icmpChecksum)
+                out
+            }
+            else -> null
+        }
+    }
+
     fun computeChecksum(data: ByteArray, offset: Int, length: Int): Int {
         var sum = 0L
         var i = offset

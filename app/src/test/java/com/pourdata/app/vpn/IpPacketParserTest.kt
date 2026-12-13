@@ -158,4 +158,72 @@ class IpPacketParserTest {
             packet.copyOfRange(parsed.payloadOffset, parsed.payloadOffset + parsed.payloadLength)
         )
     }
+
+    @Test
+    fun `buildIcmpUnreachablePacket builds valid IPv4 Type 3 Code 3`() {
+        val src = InetAddress.getByName("10.0.0.2")
+        val dst = InetAddress.getByName("93.184.216.34")
+        val template = IpPacketInfo(
+            version = 4,
+            protocol = 17,
+            srcAddress = src,
+            dstAddress = dst,
+            srcPort = 54321,
+            dstPort = 443,
+            headerLength = 20,
+            totalLength = 28,
+            payloadOffset = 28,
+            payloadLength = 0
+        )
+        val rawUdp = IpPacketParser.buildUdpResponsePacket(
+            IpPacketInfo(
+                version = 4,
+                protocol = 17,
+                srcAddress = dst,
+                dstAddress = src,
+                srcPort = 443,
+                dstPort = 54321,
+                headerLength = 20,
+                totalLength = 32,
+                payloadOffset = 28,
+                payloadLength = 4
+            ),
+            byteArrayOf(1, 2, 3, 4)
+        )
+        val icmp = IpPacketParser.buildIcmpUnreachablePacket(template, rawUdp, rawUdp.size)!!
+        assertEquals(0x45, icmp[0].toInt() and 0xFF)
+        assertEquals(1, icmp[9].toInt() and 0xFF) // ICMP
+        assertEquals(0, IpPacketParser.computeChecksum(icmp, 0, 20)) // IPv4 header checksum
+        assertEquals(3, icmp[20].toInt() and 0xFF) // Type 3
+        assertEquals(3, icmp[21].toInt() and 0xFF) // Code 3
+        assertEquals(0, IpPacketParser.computeChecksum(icmp, 20, icmp.size - 20)) // ICMP checksum
+    }
+
+    @Test
+    fun `buildIcmpUnreachablePacket builds valid IPv6 Type 1 Code 4`() {
+        val src = InetAddress.getByName("fd00::2")
+        val dst = InetAddress.getByName("2606:4700::1")
+        val template = IpPacketInfo(
+            version = 6,
+            protocol = 17,
+            srcAddress = src,
+            dstAddress = dst,
+            srcPort = 54321,
+            dstPort = 443,
+            headerLength = 40,
+            totalLength = 52,
+            payloadOffset = 48,
+            payloadLength = 4
+        )
+        val rawUdp = ByteArray(52).apply {
+            this[0] = 0x60.toByte()
+            this[6] = 17.toByte()
+        }
+        val icmp = IpPacketParser.buildIcmpUnreachablePacket(template, rawUdp, rawUdp.size)!!
+        assertEquals(0x60, icmp[0].toInt() and 0xF0)
+        assertEquals(58, icmp[6].toInt() and 0xFF) // ICMPv6
+        assertEquals(1, icmp[40].toInt() and 0xFF) // Type 1
+        assertEquals(4, icmp[41].toInt() and 0xFF) // Code 4
+        assertEquals(40 + 8 + 52, icmp.size)
+    }
 }

@@ -85,17 +85,19 @@ object RootCaInstaller {
                 if ! mount | grep -q ' on /system/etc/security/cacerts type tmpfs'; then
                   mount -t tmpfs tmpfs /system/etc/security/cacerts
                 fi
+                chown root:root /system/etc/security/cacerts
+                chmod 755 /system/etc/security/cacerts
+                chcon u:object_r:system_file:s0 /system/etc/security/cacerts 2>/dev/null || true
                 cp "${'$'}TMP"/* /system/etc/security/cacerts/
                 chown root:root /system/etc/security/cacerts/*
                 chmod 644 /system/etc/security/cacerts/*
                 chcon u:object_r:system_file:s0 /system/etc/security/cacerts/* 2>/dev/null || true
                 if [ -d /apex/com.android.conscrypt/cacerts ]; then
                   mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts
-                  for Z in ${'$'}(pidof zygote) ${'$'}(pidof zygote64); do
-                    nsenter --mount=/proc/${'$'}Z/ns/mnt -- /bin/mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts
-                  done
-                  for Z in ${'$'}(pidof zygote) ${'$'}(pidof zygote64); do
-                    for P in ${'$'}(ps -A -o PID,PPID | awk -v z=${'$'}Z '${'$'}2==z{print ${'$'}1}'); do
+                  ZYGOTES="${'$'}(pidof zygote 2>/dev/null || true) ${'$'}(pidof zygote64 2>/dev/null || true) ${'$'}(pidof webview_zygote 2>/dev/null || true) ${'$'}(pidof usap32 2>/dev/null || true) ${'$'}(pidof usap64 2>/dev/null || true)"
+                  for Z in ${'$'}ZYGOTES; do
+                    nsenter --mount=/proc/${'$'}Z/ns/mnt -- /bin/mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts 2>/dev/null || true
+                    for P in ${'$'}(ps -A -o PID,PPID 2>/dev/null | awk -v z=${'$'}Z '${'$'}2==z{print ${'$'}1}'); do
                       nsenter --mount=/proc/${'$'}P/ns/mnt -- /bin/mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts 2>/dev/null || true
                     done
                   done

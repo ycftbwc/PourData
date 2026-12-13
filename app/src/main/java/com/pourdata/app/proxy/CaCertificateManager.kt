@@ -3,6 +3,8 @@ package com.pourdata.app.proxy
 import android.content.Context
 import android.util.Base64
 import org.bouncycastle.asn1.x500.X500Name
+import org.bouncycastle.asn1.x500.X500NameBuilder
+import org.bouncycastle.asn1.x500.style.BCStyle
 import org.bouncycastle.asn1.x509.BasicConstraints
 import org.bouncycastle.asn1.x509.ExtendedKeyUsage
 import org.bouncycastle.asn1.x509.Extension
@@ -87,6 +89,7 @@ class CaCertificateManager(private val context: Context) {
                 }
             }
 
+            leafCache.clear()
             val keyPair = generateRsaKeyPair(2048)
             val now = System.currentTimeMillis()
             val notBefore = Date(now - 24L * 60L * 60L * 1000L)
@@ -231,8 +234,10 @@ class CaCertificateManager(private val context: Context) {
             val notAfter = Date(now + 365L * 24L * 60L * 60L * 1000L)
             val serial = BigInteger(128, random).abs()
 
-            val issuer = X500Name(caCert.subjectX500Principal.name)
-            val subject = X500Name("CN=$hostname")
+            val issuer = X500Name.getInstance(caCert.subjectX500Principal.encoded)
+            val subject = X500NameBuilder(BCStyle.INSTANCE)
+                .addRDN(BCStyle.CN, hostname.take(64))
+                .build()
 
             val builder = JcaX509v3CertificateBuilder(
                 issuer,
